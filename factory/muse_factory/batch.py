@@ -176,8 +176,8 @@ def _int(value: object, low: int, high: int, default: int) -> int:
         return default
 
 
-# (row prompt, image offset, free reference slots) -> (face paths, lock lines, character ids)
-CastLock = Callable[[str, int, int], tuple[list[str], list[str], list[str]]]
+# (prompt, image offset, free reference slots, audio offset) -> (paths, lines, character ids)
+CastLock = Callable[[str, int, int, int], tuple[list[str], list[str], list[str]]]
 
 
 def build_specs(s: Settings, rows: list, *, join: bool = False, chain: bool = False,
@@ -233,7 +233,8 @@ def build_specs(s: Settings, rows: list, *, join: bool = False, chain: bool = Fa
             faces: list[str] = []
             if lock is not None:
                 own = sum(1 for i in ids if index[i].get("kind") == "image")
-                faces, lines, cids = lock(prompt, own + (1 if linked else 0), limit - len(ids))
+                sounds = sum(1 for i in ids if index[i].get("kind") == "audio")
+                faces, lines, cids = lock(prompt, own + (1 if linked else 0), limit - len(ids), sounds)
                 if lines:
                     text += "\n\n" + "\n".join(lines)
                 if cast_out is not None and cids:

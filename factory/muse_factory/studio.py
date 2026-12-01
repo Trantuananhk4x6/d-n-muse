@@ -33,8 +33,9 @@ from .claude import ClaudeWriter
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
 from .errors import FactoryError, vi_reason
-from .characters import (ANGLES, add_photos, cast_people, find_cast, image_count, lock_block, clear_voice, delete_image, make_angles, new_character, set_voice,
-                         voice_from_clip)
+from .characters import (ANGLES, add_photos, angle_drifted, audio_count, cast_people, find_cast, image_count,
+                         lock_block, clear_voice, delete_image, make_angles, new_character, set_voice,
+                         lock_mode, voice_from_clip, voice_lock)
 from . import identity, publish
 from . import likeness, qc
 from .ads import write_ads
@@ -55,6 +56,9 @@ from .runner import Runner, Slots, batch_dir, join_groups, write_report
 from .store import FAILED, Store
 from .heal import revivable
 from . import campaign as camp
+from . import audio, beatvideo
+from .library import new_id
+from .music import MusicLibrary, compose as compose_song, new_song, styles as music_styles
 
 WEB_DIR = Path(__file__).parent / "web"
 JOBS_DIR = PROJECT_ROOT / "jobs"
@@ -119,13 +123,14 @@ class Studio:
         self._capacity = (0.0, max(1, settings.max_inflight))
         self.lib = Library(settings)
         self.samples = SampleLibrary(settings.output_dir)
+        self.songs = MusicLibrary(settings.output_dir)
         self.chores: dict[str, threading.Thread] = {}  # sheet / script writers
         self.claude = ClaudeWriter(settings.output_dir / "claude.json")  # optional script writer
         self.client.writer = self.slow.writer = self.claude
         self.revived: dict[tuple[str, str], int] = {}   # (batch, job) -> automatic re-render rounds
 
-    MUSE_CHORES = ("script", "identity", "keyframes", "angles", "publish", "long")
-    TEXT_CHORES = ("script", "publish", "long")   # Claude writes these when it has a key: no Muse lane
+    MUSE_CHORES = ("script", "identity", "keyframes", "angles", "publish", "long", "music", "beat")
+    TEXT_CHORES = ("script", "publish", "long", "music", "beat")   # Claude writes these when it has a key: no Muse lane
     RETRY_WAITS = (60.0, 180.0, 600.0)   # Muse down / overloaded / bad answer: try again by itself
     REVIVE_ROUNDS = 2                   # failed clips get re-queued by themselves this many times
     REVIVE_WAIT = 120.0                 # ... after a short rest (Muse is often just busy)
@@ -170,7 +175,9 @@ class Studio:
         """Runner verify hook: picture QC, then face likeness for film clips (skipped when the
         faceqc container is not running)."""
         info = qc.check(path)
-        likeness.check_clip(self.lib, self.faceqc, path)
+        face = likeness.check_clip(self.lib, self.faceqc, path)
+        if face and face.get("restored"):     # the earlier, truer-faced render is back in place
+            info = probe(path)
         return info
 
     def _chore(self, key: str, fn: Callable[[], object], again: Callable[[], object] | None = None,
@@ -230,7 +237,7 @@ class Studio:
     def refs_dir_for(self, batch: str) -> Path:
         if batch == QUICK:
             return batch_dir(self.s, QUICK) / "refs"
-        if batch.startswith(("phim-", "tt-")):
+        if batch.startswith(("phim-", "tt-") + BEAT_PREFIXES):
             return self.s.output_dir
         return JOBS_DIR
 
@@ -252,9 +259,12 @@ class Studio:
                 self.film_action(fid, "identity-draw", {})      # draws only the missing ones
         for char in self.lib.characters():
             self.crop_faces(char["id"])          # older characters, or faceqc was down when added
+            if char.get("angles") and not char.get("angle_scores"):
+                self.check_angles(char["id"])
             if char.get("sheet_status") == "working":
                 done = {a["view"] for a in char.get("angles") or []}
                 self.make_angles(char["id"], [k for k, *_ in ANGLES if k not in done] or None)
+        self._recover_sound()
         store = Store(self.s.db_path)
         try:
             unfinished = [b for b in store.batches()
@@ -267,6 +277,21 @@ class Studio:
         for name in resumed:
             self.start(name, self.refs_dir_for(name))
         return resumed
+
+    def _recover_sound(self) -> None:
+        """Songs still being made and sound videos still being planned / joined carry on."""
+        for track in self.songs.tracks():
+            if track.get("status") == "working":
+                self.track_action(track["id"], "retry", {})
+        by_id = {c["id"]: c for c in self.lib.characters()}
+        for p in self.beat_list():
+            cast = [by_id[c] for c in p.get("cast_ids") or [] if c in by_id]
+            if p.get("status") == "planning" and p["kind"] == "mv" and p.get("shot_list"):
+                self._chore(f"beat-{p['batch'][3:]}", lambda b=p["batch"], s=p["shot_list"], c=cast: self._plan_mv(b, s, c))
+            elif p.get("status") == "planning" and p["kind"] == "gn":
+                self._chore(f"voice-{p['batch'][3:]}", lambda b=p["batch"], c=cast: self._plan_voice(b, c))
+            elif p.get("status") == "joining":
+                self._chore(f"join-{p['batch']}", lambda b=p["batch"]: self._produce_beat(b, self._say(b)))
 
     def _resume_script(self, film: dict) -> None:
         """The writer died with the old process: carry on where it stopped."""
@@ -334,6 +359,8 @@ class Studio:
                     continue                 # assemble once the revived clips are in
                 if batch.startswith("phim-"):
                     self._produce(batch, say)
+                elif batch.startswith(BEAT_PREFIXES):
+                    self._produce_beat(batch, say)
                 else:
                     join_groups(self.s, store, batch, say)
                 # jobs queued while we were joining (redo / take / render) would otherwise wait forever
@@ -399,6 +426,7 @@ class Studio:
                 "order": r.spec.order, "attempts": r.attempts, "error": r.error,
                 "seconds": r.seconds, "submitted_at": r.submitted_at,
                 "url": _file_url(self.s, r.output) if r.output else None,
+                "face": likeness.clip_score(Path(r.output)) if r.output else None,
             } for r in rows]
             counts = store.counts(name)
         finally:
@@ -421,6 +449,8 @@ class Studio:
             for s in self.samples.samples(folder["id"]):
                 for r in s.get("remakes") or []:
                     out[r["batch"]] = f"Tái tạo: {s['name']}"
+        for project in self.beat_list():
+            out[project["batch"]] = f"{beatvideo.KINDS[project['kind']]}: {project.get('title') or ''}".rstrip(": ")
         return out
 
     def library(self) -> list[dict]:
@@ -440,6 +470,8 @@ class Studio:
                         label = f"{titles[name]}, trọn bộ"
                     elif name in titles and re.fullmatch(r"tap\d+", p.stem):
                         label = f"{titles[name]}, tập {int(p.stem[3:])}"
+                    elif name.startswith(BEAT_PREFIXES) and name in titles:
+                        label = titles[name]
                     else:
                         label = f"Video hoàn chỉnh {p.stem}"
                     items.append({"batch": name, "id": p.stem, "prompt": label,
@@ -479,7 +511,10 @@ class Studio:
         if long:   # documents: Muse reads them first (background)
             return self._quick_long(prompt, aspect, duration, images, count, stamp, refs_dir, source,
                                     people, [c["id"] for c in cast])
-        faces, locks = lock_block(people, image_count(images))
+        faces, locks = lock_block(people, image_count(images), lock_mode(prompt, str(body.get("lock_mode") or "")))
+        voice, said = voice_lock(self.lib, cast, prompt, audio_count(images),
+                                 batchlib.MAX_REFS - len(images) - len(faces))
+        faces, locks = faces + voice, locks + said
         text = prompt + ("\n\n" + "\n".join(locks) if locks else "")
         specs = [JobSpec(job_id=f"{stamp}-{i + 1}" if count > 1 else stamp, prompt=text,
                          aspect=aspect, duration=duration, images=images + tuple(faces),
@@ -600,17 +635,19 @@ class Studio:
 
     def build_batch(self, body: dict) -> dict:
         name = re.sub(r"[^0-9A-Za-z._-]+", "-", str(body.get("name") or "")).strip("-.")
-        if not name or not _NAME.match(name) or name == QUICK or name.startswith(("phim-", "tt-")):
+        if not name or not _NAME.match(name) or name == QUICK or name.startswith(("phim-", "tt-") + BEAT_PREFIXES):
             raise FactoryError("Tên lô chỉ gồm chữ không dấu, số, - hoặc _")
         rows = body.get("rows")
         picked = [str(c) for c in body.get("cast") or []] if isinstance(body.get("cast"), list) else []
+        mode = str(body.get("lock_mode") or "auto")
         chars = self.lib.characters()
 
-        def lock(prompt: str, offset: int, budget: int) -> tuple[list[str], list[str], list[str]]:
+        def lock(prompt: str, offset: int, budget: int, audio: int = 0) -> tuple[list[str], list[str], list[str]]:
             named = find_cast(prompt, chars)   # a row naming people uses just them
             cast = named[:self.MAX_CAST] if named else self._cast(picked, "")
-            faces, lines = lock_block(cast_people(self.lib, cast, budget), offset)
-            return faces, lines, [c["id"] for c in cast]
+            faces, lines = lock_block(cast_people(self.lib, cast, budget), offset, lock_mode(prompt, mode))
+            voice, said = voice_lock(self.lib, cast, prompt, audio, budget - len(faces))
+            return faces + voice, lines + said, [c["id"] for c in cast]
 
         jobs_cast: dict[str, list[str]] = {}
         specs = batchlib.build_specs(self.s, rows, join=bool(body.get("join")), chain=bool(body.get("chain")),
@@ -890,6 +927,27 @@ class Studio:
             raise LookupError(verb)
         return {"ok": True}
 
+    def redo_job(self, name: str, body: dict) -> dict:
+        """Dựng lại one finished or failed clip of a quick / batch / remake batch (films have
+        their own takes). The face check starts over for it."""
+        job = str(body.get("job") or "")
+        if name.startswith("phim-"):
+            raise FactoryError("Cảnh phim dựng lại trong mục Phim")
+        store = Store(self.s.db_path)
+        try:
+            row = next((r for r in store.rows(name) if r.job_id == job), None)
+            if row is None:
+                raise LookupError(job)
+            if row.status == "running":
+                raise FactoryError("Clip này đang dựng")
+            if row.output:
+                likeness.reset_clip(Path(row.output))
+            store.redo(name, row.spec)
+        finally:
+            store.close()
+        self.start(name, self.refs_dir_for(name))
+        return {"ok": True}
+
     def accounts(self) -> dict:
         data = self.client.accounts()
         out = []
@@ -950,7 +1008,8 @@ class Studio:
         url = lambda n: self._media_url(folder / n) if n else None  # noqa: E731
         return {**c, "photo_urls": [url(n) for n in c.get("photos") or []],
                 "images": [{"name": a["file"], "label": labels.get(a["view"], a["view"]), "url": url(a["file"]),
-                            "angle": True} for a in c.get("angles") or []]
+                            "angle": True, "view": a["view"], "drift": angle_drifted(c, a["file"])}
+                           for a in c.get("angles") or []]
                 + [{"name": n, "label": "Ảnh gốc", "url": url(n), "angle": False} for n in c.get("photos") or []],
                 "sheet_url": url(c.get("sheet")) or (url(c["photos"][0]) if c.get("photos") else None),
                 "sheet_error": _show_error(c.get("sheet_error")),
@@ -982,8 +1041,17 @@ class Studio:
         self.lib.update_character(cid, sheet_status="working", sheet_error=None)
         self._chore(f"angles-{cid}", lambda: make_angles(self.lib, self.slow, cid, views),
                     waiting=lambda msg: self.lib.update_character(cid, sheet_status="working", sheet_error=None,
-                                                                  sheet_progress=msg))
+                                                                  sheet_progress=msg),
+                    done=lambda: self.check_angles(cid))
         return {"ok": True}
+
+    def check_angles(self, cid: str) -> None:
+        """faceqc compares Muse's drawn angles with the real photos; drifted ones stop being refs."""
+        def run() -> None:
+            if (crop := self.chores.get(f"crop-{cid}")) and crop.is_alive():
+                crop.join(300)             # crops of the real photos make the comparison fairer
+            likeness.check_angles(self.lib, self.faceqc, cid)
+        self._chore(f"angleqc-{cid}", run)
 
     def character_action(self, cid: str, verb: str, body: dict) -> dict:
         self.lib.character(cid)
@@ -1473,7 +1541,8 @@ class Studio:
         faces = cast_people(self.lib, cast, 6)   # [视频1] segment + chained frame leave room for 2 each
         specs = remake_specs(self.samples, fid, sid, faces, instruction,
                              keep_dialogue=bool(body.get("keep_dialogue", True)),
-                             chain=bool(body.get("chain", True)))
+                             chain=bool(body.get("chain", True)),
+                             mode=lock_mode(instruction, str(body.get("lock_mode") or "")))
         sample = self.samples.sample(fid, sid)
         batch = f"tt-{sid}-{len(sample.get('remakes') or []) + 1}"
         if cast:
@@ -1491,7 +1560,288 @@ class Studio:
         return {"batch": batch, "segments": len(specs)}
 
 
+    # ---- music library ----------------------------------------------------------
+    def _track_view(self, tr: dict) -> dict:
+        folder = self.songs.dir(tr["id"])
+        url = self._media_url(folder / tr["file"]) if tr.get("file") else None
+        view = {k: tr.get(k) for k in ("id", "name", "source", "brief", "style", "status", "step",
+                                       "warning", "seconds", "bpm", "sections", "created")}
+        return {**view, "url": url, "bars": len(tr.get("bars") or []), "busy": tr.get("status") == "working",
+                "error": _show_error(tr.get("error"))}
+
+    def music(self) -> dict:
+        return {"tracks": [self._track_view(t) for t in self.songs.tracks()], "styles": music_styles(),
+                "projects": [self._beat_view(p) for p in self.beat_list()]}
+
+    def compose_music(self, body: dict) -> dict:
+        track = new_song(self.songs, str(body.get("brief") or ""), str(body.get("style") or ""),
+                         body.get("seconds") or 60, str(body.get("name") or ""))
+        self._compose(track["id"])
+        return self._track_view(track)
+
+    def _compose(self, tid: str) -> None:
+        self._chore(f"music-{tid}", lambda: compose_song(self.songs, self.slow, tid))
+
+    def upload_track(self, filename: str, stream, size: int) -> dict:
+        track = self.songs.add_upload(filename, stream, size)
+        self._chore(f"musicqc-{track['id']}", lambda: self.songs.analyse(track["id"]))
+        return self._track_view(track)
+
+    def track_action(self, tid: str, verb: str, body: dict) -> dict:
+        track = self.songs.track(tid)
+        if verb == "delete":
+            self.songs.delete(tid)
+            return {"ok": True}
+        if verb == "save":
+            name = str(body.get("name") or "").strip()[:60]
+            if not name:
+                raise FactoryError("Bài nhạc cần có tên")
+            return self._track_view(self.songs.update(tid, name=name))
+        if verb == "retry":
+            self.songs.update(tid, status="working", error=None, step="Đang chờ")
+            if track.get("source") == "ai":
+                self._compose(tid)
+            else:
+                self._chore(f"musicqc-{tid}", lambda: self.songs.analyse(tid))
+            return {"ok": True}
+        raise LookupError(verb)
+
+    # ---- videos from sound (music video / voice) ----------------------------------
+    VOICE_MAX = 600   # seconds of voice per video
+
+    def _voice_dir(self) -> Path:
+        return self.s.output_dir / "giong" / "tai-len"   # 3 levels deep: /files/ serves it
+
+    def upload_voice(self, filename: str, stream, size: int) -> dict:
+        """A voice recording for "Video theo giọng nói": saved, measured and split at pauses."""
+        ext = Path(filename).suffix.lower()
+        if ext not in audio.AUDIO_EXTS:
+            raise FactoryError("Giọng nói phải là MP3, WAV, M4A, AAC, OGG, WEBM (hoặc video có tiếng)")
+        if not 0 < size <= 200 * 1024 * 1024:
+            raise FactoryError("File giọng tối đa 200 MB")
+        folder = self._voice_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"{time.strftime('%m%d-%H%M%S')}-{secrets.token_hex(2)}{ext}"
+        left = size
+        with dest.open("wb") as fh:
+            while left > 0 and (chunk := stream.read(min(1 << 20, left))):
+                fh.write(chunk)
+                left -= len(chunk)
+        if left:
+            dest.unlink(missing_ok=True)
+            raise FactoryError("Tải giọng lên bị ngắt giữa chừng")
+        seconds = audio.seconds_of(dest)
+        if not 1.0 <= seconds <= self.VOICE_MAX:
+            dest.unlink(missing_ok=True)
+            raise FactoryError(f"Giọng nói cần dài từ 1 giây đến {self.VOICE_MAX // 60} phút")
+        pieces = audio.speech_pieces(seconds, audio.silences(dest))
+        return {"upload": dest.name, "seconds": round(seconds, 1), "pieces": len(pieces),
+                "url": self._media_url(dest)}
+
+    def beat_list(self) -> list[dict]:
+        out = []
+        for path in self.s.output_dir.glob(f"*/{beatvideo.PROJECT}"):
+            if path.parent.name.startswith(BEAT_PREFIXES):
+                try:
+                    out.append(read_json(path))
+                except (OSError, ValueError):
+                    continue
+        return sorted(out, key=lambda p: -p.get("created", 0))
+
+    def _beat_view(self, p: dict) -> dict:
+        store = Store(self.s.db_path)
+        try:
+            counts = store.counts(p["batch"])
+        finally:
+            store.close()
+        final = batch_dir(self.s, p["batch"]) / "final" / "video.mp4"
+        view = {k: p.get(k) for k in ("batch", "kind", "title", "status", "step", "warning", "created",
+                                      "aspect", "shots", "seconds", "cast")}
+        return {**view, "error": _show_error(p.get("error")), "counts": counts,
+                "running": self.running(p["batch"]), "url": self._media_url(final),
+                "label": beatvideo.KINDS[p["kind"]]}
+
+    def _set_beat(self, batch: str, **fields: object) -> dict:
+        with self.lock:
+            folder = batch_dir(self.s, batch)
+            return beatvideo.save_project(folder, {**beatvideo.read_project(folder), **fields})
+
+    def _shots(self, track: dict, body: dict) -> list[dict]:
+        if track.get("status") != "ready":
+            raise FactoryError("Bài nhạc chưa sẵn sàng")
+        return beatvideo.cut_plan(track, str(body.get("pace") or "vua"), _num(body.get("start")),
+                                  _num(body.get("end")) or None,
+                                  int(_num(body.get("max_clips")) or beatvideo.MAX_CLIPS))
+
+    def beat_preview(self, body: dict) -> dict:
+        """How a song would be cut (no Muse): shot count and lengths, before spending quota."""
+        shots = self._shots(self.songs.track(str(body.get("track") or "")), body)
+        lengths = [s["end"] - s["start"] for s in shots]
+        return {"shots": len(shots), "seconds": round(sum(lengths), 1),
+                "shortest": round(min(lengths), 1), "longest": round(max(lengths), 1)}
+
+    def create_beat(self, body: dict) -> dict:
+        kind = str(body.get("kind") or "")
+        if kind not in beatvideo.KINDS:
+            raise FactoryError("Chọn loại video")
+        aspect = str(body.get("aspect") or self.s.default_aspect)
+        if aspect not in ASPECTS:
+            raise FactoryError("Khung hình không hợp lệ")
+        text = str(body.get("brief") or "").strip()[:1500]
+        cast = self._cast(body.get("cast"), text)
+        pid = new_id()
+        batch = f"{kind}-{pid}"
+        folder = batch_dir(self.s, batch)
+        project = {"batch": batch, "kind": kind, "created": time.time(), "aspect": aspect, "status": "planning",
+                   "step": "Đang chuẩn bị", "error": None, "cast": [c["name"] for c in cast],
+                   "cast_ids": [c["id"] for c in cast], "mode": lock_mode(text, str(body.get("lock_mode") or "")),
+                   "brief": text}
+        if kind == "mv":
+            track = self.songs.track(str(body.get("track") or ""))
+            if not text:
+                raise FactoryError("Hãy mô tả ý tưởng video cho bài nhạc")
+            shots = self._shots(track, body)
+            sing = body.get("sing")
+            project.update(track=track["id"], shot_list=shots, title=str(body.get("title") or "").strip()[:80] or track.get("name"),
+                           bpm=track.get("bpm"), spans=[[s["start"], s["end"]] for s in shots], shots=len(shots),
+                           seconds=round(shots[-1]["end"] - shots[0]["start"], 1),
+                           rhythm=body.get("rhythm", True) is not False,
+                           sing=bool(beatvideo._SING.search(text)) if sing in (None, "auto") else bool(sing))
+            beatvideo.save_project(folder, project)
+            self._chore(f"beat-{pid}", lambda: self._plan_mv(batch, shots, cast))
+        else:
+            path = self._voice_dir() / Path(str(body.get("upload") or "x")).name
+            if not body.get("upload") or not path.is_file():
+                raise FactoryError("Hãy tải giọng nói lên trước")
+            seconds = audio.seconds_of(path)
+            pieces = audio.speech_pieces(seconds, audio.silences(path))
+            lines = beatvideo.assign_lines(pieces, str(body.get("transcript") or "")[:20000])
+            music = str(body.get("music") or "")
+            if music:
+                self.songs.file(self.songs.track(music))      # must exist and be ready
+            project.update(voice=path.name, title=str(body.get("title") or "").strip()[:80] or "Video nói",
+                           spans=[list(p) for p in pieces], lines=lines, shots=len(pieces), seconds=round(seconds, 1),
+                           music=music, subtitles=bool(body.get("subtitles")),
+                           chain=body.get("chain", True) is not False)
+            beatvideo.save_project(folder, project)
+            self._chore(f"voice-{pid}", lambda: self._plan_voice(batch, cast))
+        return self._beat_view(project)
+
+    def _plan_mv(self, batch: str, shots: list[dict], cast: list[dict]) -> None:
+        folder = batch_dir(self.s, batch)
+        p = beatvideo.read_project(folder)
+        try:
+            self._set_beat(batch, step=f"AI đang viết {len(shots)} cảnh")
+            texts, warning = beatvideo.write_shots(self.slow, p["brief"], shots, p["cast"],
+                                                   float(p.get("bpm") or 0), bool(p.get("sing")))
+            self._set_beat(batch, step="Đang cắt nhạc cho từng cảnh", warning=warning)
+            budget = batchlib.MAX_REFS - (1 if p.get("rhythm") else 0)
+            people = cast_people(self.lib, cast, min(budget, 6))
+            song = self.songs.file(self.songs.track(p["track"]))
+            specs = beatvideo.mv_specs(p, shots, texts, people, p.get("mode") or "", song, folder / "refs",
+                                       p["aspect"], bool(p.get("rhythm")))
+            self._start_beat(batch, specs, p)
+        except Exception as exc:
+            self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+            raise
+
+    def _plan_voice(self, batch: str, cast: list[dict]) -> None:
+        folder = batch_dir(self.s, batch)
+        p = beatvideo.read_project(folder)
+        try:
+            self._set_beat(batch, step="Đang cắt giọng theo từng câu")
+            people = cast_people(self.lib, cast[:2], 6)
+            specs = beatvideo.voice_specs([tuple(x) for x in p["spans"]], p["lines"], self._voice_dir() / p["voice"],
+                                          folder / "refs", p["cast"][0] if p["cast"] else "", p.get("brief") or "",
+                                          people, p.get("mode") or "", p["aspect"], bool(p.get("chain")))
+            self._start_beat(batch, specs, p)
+        except Exception as exc:
+            self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+            raise
+
+    def _start_beat(self, batch: str, specs: list[JobSpec], p: dict) -> None:
+        if p.get("cast_ids"):
+            likeness.save_cast(batch_dir(self.s, batch), {sp.job_id: p["cast_ids"] for sp in specs})
+        store = Store(self.s.db_path)
+        try:
+            store.sync(batch, specs)
+        finally:
+            store.close()
+        self._set_beat(batch, status="rendering", step="Muse đang dựng các cảnh", error=None)
+        self.start(batch, self.s.output_dir)
+
+    def _produce_beat(self, batch: str, say: Callable[[str], None]) -> None:
+        """All clips of a music / voice video are in: cut them on the sound and join."""
+        folder = batch_dir(self.s, batch)
+        try:
+            p = beatvideo.read_project(folder)
+        except (OSError, ValueError):
+            return
+        store = Store(self.s.db_path)
+        try:
+            rows = sorted(store.rows(batch), key=lambda r: (r.spec.order, r.job_id))
+        finally:
+            store.close()
+        if not rows or any(r.status in ("pending", "running") for r in rows):
+            return
+        clips = [Path(r.output) if r.status == "done" and r.output and Path(r.output).is_file() else None
+                 for r in rows]
+        if not any(clips):
+            self._set_beat(batch, status="failed", step="", error="Muse chưa dựng được cảnh nào")
+            return
+        missing = sum(1 for c in clips if c is None)
+        self._set_beat(batch, status="joining",
+                       step="Đang ghép video theo " + ("nhạc" if p["kind"] == "mv" else "giọng"))
+        try:
+            spans = [(float(a), float(b)) for a, b in p["spans"]][:len(clips)]
+            dest = folder / "final" / "video.mp4"
+            if p["kind"] == "mv":
+                sound = self.songs.file(self.songs.track(p["track"]))
+                beatvideo.assemble(clips, spans, sound, dest, p["aspect"], skip_head=True)
+            else:
+                bed = self.songs.file(self.songs.track(p["music"])) if p.get("music") else None
+                beatvideo.assemble(clips, spans, self._voice_dir() / p["voice"], dest, p["aspect"],
+                                   skip_head=False, music_bed=bed, srt_lines=p.get("lines"),
+                                   burn=bool(p.get("subtitles")), polish=True)
+        except Exception as exc:
+            self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+            say(f"✗ Ghép video lỗi: {exc}")
+            raise
+        note = f" ({missing} cảnh lỗi được thay bằng cảnh liền trước)" if missing else ""
+        self._set_beat(batch, status="done", step="", error=None, warning=(p.get("warning") or "") + note)
+        say(f"★ Đã ghép video{note}")
+
+    def beat_action(self, batch: str, verb: str) -> dict:
+        folder = batch_dir(self.s, batch)
+        if not batch.startswith(BEAT_PREFIXES) or not beatvideo.project_path(folder).is_file():
+            raise LookupError(batch)
+        if verb == "assemble":
+            self._produce_beat(batch, self._say(batch))
+        elif verb == "delete":
+            self.stop(batch)
+            store = Store(self.s.db_path)
+            try:
+                store.prune(batch, set())
+            finally:
+                store.close()
+            shutil.rmtree(folder, ignore_errors=True)
+            self._set_paused(batch, False)
+        else:
+            raise LookupError(verb)
+        return {"ok": True}
+
+
 # ---- helpers -----------------------------------------------------------------
+BEAT_PREFIXES = ("mv-", "gn-")
+
+
+def _num(value: object) -> float:
+    try:
+        return max(0.0, float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _show_error(msg: str | None) -> str | None:
     """Older records may hold raw Chinese errors from muse2api: show them in Vietnamese."""
     if msg and re.search(r"[一-鿿]", msg):
@@ -1538,7 +1888,7 @@ _MEDIA_TYPES = {
     ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/mp4",
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
     ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg",
-    ".srt": "text/plain; charset=utf-8",
+    ".flac": "audio/flac", ".opus": "audio/ogg", ".srt": "text/plain; charset=utf-8",
 }
 _AUDIO_EXT = {"mpeg": ".mp3", "mp3": ".mp3", "wav": ".wav", "x-wav": ".wav", "wave": ".wav", "mp4": ".m4a",
               "x-m4a": ".m4a", "m4a": ".m4a", "aac": ".aac", "ogg": ".ogg", "webm": ".ogg"}
@@ -1709,6 +2059,7 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 "/api/samples": studio.sample_folders,
                 "/api/media": studio.media,
                 "/api/campaigns": studio.campaigns,
+                "/api/music": studio.music,
             }
             if path in routes:
                 return self._guard(lambda: self._json(200, routes[path]()))
@@ -1746,6 +2097,11 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["tai-lieu.txt"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
                 return self._guard(lambda: self._json(200, studio.read_doc(name, self.rfile, size)))
+            if path in ("/api/music/upload", "/api/voice/upload"):  # raw audio body, streamed to disk
+                name = (parse_qs(urlparse(self.path).query).get("name") or ["nhac.mp3"])[0]
+                size = int(self.headers.get("Content-Length") or 0)
+                fn = studio.upload_track if path == "/api/music/upload" else studio.upload_voice
+                return self._guard(lambda: self._json(200, fn(name, self.rfile, size)))
             if path == "/api/media":  # raw media body for the batch tray, streamed to disk
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["file"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
@@ -1808,6 +2164,18 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 m = re.match(r"^/api/campaigns/([0-9a-f]{10})/(plan|save|render|delete)$", path)
                 if m:
                     return self._json(200, studio.campaign_action(m.group(1), m.group(2), self._body()))
+                if path == "/api/music/compose":
+                    return self._json(200, studio.compose_music(self._body()))
+                m = re.match(r"^/api/music/([0-9a-z]+)/(delete|save|retry)$", path)
+                if m:
+                    return self._json(200, studio.track_action(m.group(1), m.group(2), self._body()))
+                if path == "/api/beatvideos":
+                    return self._json(200, studio.create_beat(self._body()))
+                if path == "/api/beatvideos/preview":
+                    return self._json(200, studio.beat_preview(self._body()))
+                m = re.match(r"^/api/beatvideos/((?:mv|gn)-[0-9a-z]+)/(assemble|delete)$", path)
+                if m:
+                    return self._json(200, studio.beat_action(m.group(1), m.group(2)))
                 if path == "/api/films":
                     return self._json(200, studio.add_film(self._body()))
                 m = re.match(r"^/api/films/([0-9a-z]+)/([a-z-]+)$", path)
@@ -1816,6 +2184,9 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 m = re.match(r"^/api/batches/([^/]+)/(start|stop|retry|join)$", path)
                 if m and _NAME.match(m.group(1)):
                     return self._json(200, studio.action(m.group(1), m.group(2)))
+                m = re.match(r"^/api/batches/([^/]+)/redo$", path)
+                if m and _NAME.match(m.group(1)):
+                    return self._json(200, studio.redo_job(m.group(1), self._body()))
                 raise LookupError(path)
             self._guard(handle)
 

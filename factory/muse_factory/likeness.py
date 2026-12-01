@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -214,13 +216,77 @@ def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
             return None  # the checker failing must never block a render
     sidecar = clip.with_suffix(".face.json")
     try:
-        rejected = int(json.loads(sidecar.read_text(encoding="utf-8")).get("rejected") or 0)
-    except (OSError, ValueError, AttributeError):
-        rejected = 0
+        before = json.loads(sidecar.read_text(encoding="utf-8"))
+        before = before if isinstance(before, dict) else {}
+    except (OSError, ValueError):
+        before = {}
+    rejected = int(before.get("rejected") or 0)
+    best = before.get("best") if isinstance(before.get("best"), dict) else None
+    keep = best_path(clip)
     summary = {**summarise(result), "people": sorted(people), "checked": time.time()}
     reason = judge(summary, rejected)
-    summary["rejected"] = rejected + (1 if reason else 0)
-    sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     if reason:
+        # the re-render may come out worse: keep the better-scoring of the two
+        if best is None or not keep.is_file() or _median(summary) > _median(best):
+            shutil.copyfile(clip, keep)
+            best = {k: summary.get(k) for k in ("faces", "median", "low", "refs")}
+        sidecar.write_text(json.dumps({**summary, "rejected": rejected + 1, "best": best},
+                                      ensure_ascii=False), encoding="utf-8")
         raise ValueError(reason)
+    summary["rejected"] = rejected
+    if best is not None and keep.is_file() and summary["median"] is not None and _median(best) > _median(summary):
+        os.replace(keep, clip)            # the earlier render had the truer face
+        summary.update(best, restored=True)
+    keep.unlink(missing_ok=True)
+    sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     return summary
+
+
+def best_path(clip: Path) -> Path:
+    """Where the better-faced earlier render of a job waits while it is re-rendered."""
+    return clip.with_suffix(".best")
+
+
+def _median(summary: dict) -> float:
+    value = summary.get("median")
+    return float(value) if isinstance(value, (int, float)) else -1.0
+
+
+def clip_score(clip: Path) -> float | None:
+    """Typical face score of a finished clip (None = not checked or no large face)."""
+    try:
+        value = json.loads(clip.with_suffix(".face.json").read_text(encoding="utf-8")).get("median")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return round(float(value), 3) if isinstance(value, (int, float)) else None
+
+
+def reset_clip(clip: Path) -> None:
+    """A manual re-render starts the face check over (fresh retry budget, no kept take)."""
+    clip.with_suffix(".face.json").unlink(missing_ok=True)
+    best_path(clip).unlink(missing_ok=True)
+
+
+def check_angles(lib: Library, qc: FaceQC, cid: str) -> dict:
+    """Score Muse's drawn angles against the user's real photos; a drifted one stops being
+    used as a face reference (characters.angle_drifted). No faceqc or no real face -> no-op."""
+    char = lib.character(cid)
+    folder = lib.char_dir(cid)
+    crops = char.get("faces") or {}
+    real = [folder / n for p in char.get("photos") or [] for n in (crops.get(p), p)
+            if n and (folder / n).is_file()][:6]
+    drawn = [a["file"] for a in char.get("angles") or [] if (folder / a["file"]).is_file()]
+    if not real or not drawn or not qc.available():
+        return char
+    try:
+        result = qc.score({"x": real}, [folder / n for n in drawn])
+    except (OSError, urllib.error.URLError, ValueError):
+        return char
+    if not (result.get("refs") or {}).get("x"):
+        return char                       # no face in the real photos (a product, a pet's back)
+    scores: dict[str, float | None] = {n: None for n in drawn}
+    for face in result.get("faces") or []:
+        name = drawn[face["frame"]] if 0 <= face.get("frame", -1) < len(drawn) else None
+        if name is not None:
+            scores[name] = max(scores[name] or 0.0, float(face.get("score") or 0.0))
+    return lib.update_character(cid, angle_scores=scores)

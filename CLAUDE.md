@@ -22,8 +22,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - `characters.py` faces -> 4 angles via Muse images (`make_angles`, `face_refs(size=)` real photo first, its faceqc
   crop `faces[photo]`=`mat-*.jpg` before it on close shots), voice lock (`set_voice`, `voice_from_clip`, `voice_ref`);
   character lock for every view: `find_cast` (names / @names in a prompt), `cast_people` (shared ref budget),
-  `lock_block`/`lock_line` (KHOÁ NHÂN VẬT text + [图N] offset). Used by films, `long_specs(people=)` (faces on
-  EVERY part), Tạo video (`Studio._cast`, body `cast`), Hàng loạt (`build_specs(lock=)`), Kho mẫu remake
+  `lock_block`/`lock_line` (KHOÁ NHÂN VẬT text + [图N] offset; `lock_mode(prompt, body lock_mode)`: "mat" = face
+  swap only, "nguoi" = whole person from the photos). Used by films, `long_specs(people=)` (faces on
+  EVERY part), Tạo video (`Studio._cast`, body `cast`), Hàng loạt (`build_specs(lock=)`), Kho mẫu remake, Nhạc & Giọng.
+  `voice_lock` adds [音频N] + KHOÁ GIỌNG in quick/batch only when the prompt has speech; drawn angles that
+  faceqc scored < `ANGLE_MIN` vs the real photos (`angle_scores`, `likeness.check_angles`) are never face refs
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
@@ -39,7 +42,17 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   or face median < `REJECT_BELOW` (once per job, `<job>.face.json`) -> ValueError -> re-render; scores come from the
   `faceqc` container (backend/faceqc, OpenCV YuNet+SFace on CPU, 127.0.0.1:18630); skipped when it is down.
   Non-film batches name their expected people in `<batch>/cast.json` (`likeness.save_cast`); `/crop` makes the
-  face crops (`likeness.crop_faces`, Studio chore `crop-<cid>` on add/photos/startup)
+  face crops (`likeness.crop_faces`, Studio chore `crop-<cid>` on add/photos/startup). A rejected render waits
+  as `<job>.best`; if the re-render scores lower it is swapped back (`restored`). `clip_score` -> job `face` in
+  `Studio.batch` (badge in the UI), `/api/batches/<b>/redo {job}` = `Studio.redo_job` (non-film, `reset_clip`)
+- Nhạc & Giọng (web/music.js|css, view `#nhac`): `audio.py` (ffmpeg+stdlib: onset flux, Ellis DP beats,
+  downbeats from bass, bar energy = loudness + busyness, `find_sections`, speech `silences`/`speech_pieces`, `cut`);
+  `synth.py` stdlib synth (STYLES, cached notes, stems -> ffmpeg master, two-pass linear loudnorm keeps the build);
+  `music.py` library output/nhac/<id>/track.json (`plan_score` writer JSON -> `normalize_score`/`fit_bars`,
+  `fallback_score`, `score_grid` exact grid, `compose` chore `music-<id>`, uploads analysed by `musicqc-<id>`);
+  `beatvideo.py` projects output/<mv|gn>-<id>/project.json: mv = `cut_plan` (shots on bar lines, short in big
+  sections) + `write_shots` + `mv_specs` (song slice [音频1]); gn = voice pieces -> `voice_specs` (lip sync,
+  chained); `Studio._produce_beat` -> `beatvideo.assemble` (exact frames per span, original sound underneath)
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

@@ -102,6 +102,52 @@ class CheckClipTest(unittest.TestCase):
             likeness.check_clip(self.lib, qc, clip)
         self.assertEqual(qc.calls[0][0], ["Lan"])
 
+    def test_worse_re_render_is_swapped_for_the_earlier_take(self) -> None:
+        first = self.clip.read_bytes()
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, FakeQC([0.15] * 6), self.clip)   # clear miss: re-render
+        self.assertTrue(likeness.best_path(self.clip).is_file())          # kept while re-rendering
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",     # the worse re-render
+                        "color=c=red:size=320x240:rate=24:duration=2", "-pix_fmt", "yuv420p", str(self.clip)],
+                       check=True, capture_output=True)
+        out = likeness.check_clip(self.lib, FakeQC([0.05] * 6), self.clip)
+        self.assertTrue(out["restored"])
+        self.assertEqual((out["median"], self.clip.read_bytes()), (0.15, first))
+        self.assertFalse(likeness.best_path(self.clip).exists())
+        self.assertEqual(likeness.clip_score(self.clip), 0.15)
+
+    def test_better_re_render_is_kept_and_reset_starts_over(self) -> None:
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, FakeQC([0.1] * 6), self.clip)
+        out = likeness.check_clip(self.lib, FakeQC([0.4] * 6), self.clip)
+        self.assertNotIn("restored", out)
+        self.assertFalse(likeness.best_path(self.clip).exists())
+        likeness.reset_clip(self.clip)
+        self.assertIsNone(likeness.clip_score(self.clip))
+        with self.assertRaises(ValueError):                              # fresh retry budget
+            likeness.check_clip(self.lib, FakeQC([0.1] * 6), self.clip)
+
+
+class AngleCheckTest(unittest.TestCase):
+    def test_drifted_angles_stop_being_face_refs(self) -> None:
+        from muse_factory.characters import face_refs
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+            lan = new_character(lib, "Lan", "", [(b"face", ".jpg")])
+            folder = lib.char_dir(lan["id"])
+            for name in ("goc-chinh-dien.webp", "goc-nghieng-trai.webp"):
+                (folder / name).write_bytes(b"x")
+            lib.update_character(lan["id"], sheet="goc-chinh-dien.webp", angles=[
+                {"view": "chinh-dien", "file": "goc-chinh-dien.webp"},
+                {"view": "nghieng-trai", "file": "goc-nghieng-trai.webp"}])
+            self.assertEqual(len(face_refs(lib, lib.character(lan["id"]), 3)), 3)
+            self.assertNotIn("angle_scores", likeness.check_angles(lib, FakeQC([0.5], up=False), lan["id"]))
+            out = likeness.check_angles(lib, FakeQC([0.5, 0.08]), lan["id"])
+            self.assertEqual(out["angle_scores"], {"goc-chinh-dien.webp": 0.5, "goc-nghieng-trai.webp": 0.08})
+            refs = [Path(r).name for r in face_refs(lib, out, 3)]
+            self.assertEqual(refs, ["photo1.jpg", "goc-chinh-dien.webp"])       # the drifted side view is out
+
 
 class CropTest(unittest.TestCase):
     def test_crops_made_once_and_skipped_when_down_or_faceless(self) -> None:

@@ -265,8 +265,9 @@ NO_COPY = ("Không chèn chữ, phụ đề hay logo; không sao chép chữ, lo
 
 
 def remake_specs(lib: SampleLibrary, fid: str, sid: str, people: list[tuple[str, str, tuple[str, ...]]],
-                 instruction: str, keep_dialogue: bool, chain: bool) -> list[JobSpec]:
-    """One JobSpec per segment. people: characters.cast_people (name, look, face paths)."""
+                 instruction: str, keep_dialogue: bool, chain: bool, mode: str = "") -> list[JobSpec]:
+    """One JobSpec per segment. people: characters.cast_people (name, look, face paths);
+    mode: characters.lock_mode ("mat" swaps only the faces, "nguoi" the whole person)."""
     sample = lib.sample(fid, sid)
     if sample.get("status") != "ready" or not sample.get("segments"):
         raise FactoryError("Video mẫu chưa phân tích xong")
@@ -285,8 +286,11 @@ def remake_specs(lib: SampleLibrary, fid: str, sid: str, people: list[tuple[str,
                      "thời lượng, ánh sáng và màu.")
         if instruction.strip():
             lines.append(f"THAY ĐỔI: {instruction.strip()}")
-        images, locks = lock_block(people, 1 if linked else 0)
-        if people:
+        images, locks = lock_block(people, 1 if linked else 0, mode)
+        if people and mode == "mat":
+            lines.append("THAY MẶT: chỉ thay gương mặt người trong [视频1] bằng gương mặt nhân vật bị khoá dưới "
+                         "đây; giữ nguyên tóc, vóc dáng, trang phục, động tác, vị trí và biểu cảm như [视频1].")
+        elif people:
             lines.append("THAY NGƯỜI: người trong [视频1] được thay bằng nhân vật bị khoá dưới đây; chỉ giữ "
                          "động tác, vị trí và biểu cảm của họ, không giữ gương mặt người trong video mẫu.")
         lines.extend(locks)

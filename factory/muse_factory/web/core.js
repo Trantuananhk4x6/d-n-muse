@@ -31,6 +31,23 @@ export async function api(path, body) {
   return data;
 }
 
+// raw file upload (streamed to disk on the server) with progress
+export function postRaw(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${url}?name=${encodeURIComponent(file.name)}`);
+    xhr.setRequestHeader("X-Studio", "1");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100)); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* non-JSON error page */ }
+      xhr.status === 200 ? resolve(data) : reject(new Error(data.error || `lỗi ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("mất kết nối tới studio"));
+    xhr.send(file);
+  });
+}
+
 export function toast(msg, isErr = false) {
   const t = h("div", { class: "toast" + (isErr ? " err" : ""), text: msg });
   $("#toasts").append(t);
@@ -127,7 +144,26 @@ export function videoTile(item) {
     ? h("span", { class: "badge final", text: "Hoàn chỉnh" })
     : item.seconds ? h("span", { class: "badge", text: `${Math.round(item.seconds)}s` }) : null;
   if (badge) frame.append(badge);
-  return h("div", { class: "tile" }, frame, h("p", { text: item.prompt }));
+  const face = faceBadge(item.face);
+  if (face) frame.append(face);
+  const redo = item.onRedo && item.face != null && item.face < FACE_OK
+    ? h("button", { type: "button", class: "btn sm ghost tile-redo", text: "Dựng lại cho giống mặt hơn",
+        onclick: item.onRedo }) : null;
+  return h("div", { class: "tile" }, frame, h("p", { text: item.prompt }), redo);
+}
+
+// face likeness (faceqc, SFace cosine): Muse clips usually score 0.15-0.45
+export const FACE_GOOD = 0.3, FACE_OK = 0.18;
+export function faceBadge(score) {
+  if (score == null) return null;
+  const [cls, text] = score >= FACE_GOOD ? ["good", "Mặt giống"] : score >= FACE_OK ? ["ok", "Mặt tạm"] : ["bad", "Mặt lệch"];
+  return h("span", { class: `face-badge ${cls}`, title: `Điểm giống mặt ${score.toFixed(2)} (từ 0.30 là giống)`, text });
+}
+
+// one clip of a quick / batch / remake batch rendered again (the face check starts over)
+export async function redoClip(batch, job) {
+  try { await api(`/api/batches/${encodeURIComponent(batch)}/redo`, { job }); toast("Đang dựng lại clip này"); }
+  catch (e) { toast(e.message, true); }
 }
 
 export function workingTile(job) {

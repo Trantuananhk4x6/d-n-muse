@@ -82,7 +82,7 @@ class BatchTest(unittest.TestCase):
         rows = [{"prompt": "Lan cầm [Ảnh 1]", "media": [img]}, {"prompt": "Bầu trời", "media": []}]
         seen = []
 
-        def lock(prompt: str, offset: int, budget: int):
+        def lock(prompt: str, offset: int, budget: int, audio: int = 0):
             seen.append((prompt, offset, budget))
             if "Lan" not in prompt:
                 return [], [], []

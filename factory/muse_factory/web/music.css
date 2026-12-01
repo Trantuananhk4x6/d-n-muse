@@ -1,0 +1,52 @@
+/* Nhạc & Giọng: song library, music video, voice video */
+#view-nhac .panel-body { display: flex; flex-direction: column; gap: 16px; padding: 18px 20px 20px; }
+.field-hint { font-weight: 400; color: var(--ink-3); }
+.row-select.wide { width: 100%; height: 40px; }
+.field select.row-select { height: 40px; background: var(--inset); color: var(--ink); }
+.field input.num { width: 110px; }
+.song-form { display: flex; flex-direction: column; gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.song-form .field-row > .btn { height: 40px; }
+
+.songs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.song { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 12px; background: var(--inset);
+        box-shadow: inset 0 0 0 1px var(--line); min-width: 0; }
+.song.bad { box-shadow: inset 0 0 0 1px var(--red); }
+.song-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.song-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song-meta { font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.song-state { font-size: 13px; color: var(--accent); }
+.song-state.bad { color: var(--red); }
+.song audio { width: 100%; height: 36px; }
+.song-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* section map: one block per part of the song, height = energy */
+.song-map { display: flex; gap: 2px; height: 16px; align-items: flex-end; }
+.song-map .sec { border-radius: 3px; min-width: 4px; }
+.song-map .low { height: 35%; background: var(--navy-line); }
+.song-map .mid { height: 65%; background: var(--amber); opacity: .7; }
+.song-map .high { height: 100%; background: var(--accent); }
+
+.voice-pick { display: flex; gap: 8px; flex-wrap: wrap; }
+.voice-file { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
+.voice-file audio { width: min(100%, 420px); height: 36px; }
+.btn.recording { border-color: var(--red); color: var(--red); animation: rec 1.2s ease-in-out infinite; }
+@keyframes rec { 50% { box-shadow: 0 0 0 4px #F0675C33; } }
+@media (prefers-reduced-motion: reduce) { .btn.recording { animation: none; } }
+
+.beat-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.beat-list .empty { grid-column: 1 / -1; }
+.beat-card { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 14px; align-items: start; padding: 12px;
+             border-radius: 12px; background: var(--inset); box-shadow: inset 0 0 0 1px var(--line); }
+.beat-card.bad { box-shadow: inset 0 0 0 1px var(--red); }
+.beat-card .tile p { display: none; }
+.beat-card .tile-frame { aspect-ratio: 9 / 16; }
+.beat-card .tile-frame[data-aspect="16:9"] { aspect-ratio: 16 / 9; }
+.beat-card .tile-frame[data-aspect="1:1"] { aspect-ratio: 1; }
+.beat-info { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.beat-kind { font-size: 11.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.beat-info .hint { margin: 0; }
+
+@media (max-width: 640px) {
+  #view-nhac .panel-body { padding: 14px 16px 16px; }
+  .songs, .beat-list { grid-template-columns: 1fr; }
+  .beat-card { grid-template-columns: 96px minmax(0, 1fr); }
+}
