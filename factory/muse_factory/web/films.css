@@ -493,3 +493,8 @@ ul.estimate.warn li:not(.warn-line) { color: var(--navy-ink); }
 @media (max-width: 820px) {
   .ad-brief { flex-direction: column; }
 }
+
+.char-kind-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted, inherit); }
+.char-kind { flex: 1; min-width: 0; border: 1px solid var(--line-2); border-radius: var(--r-ctl); background: var(--inset);
+  color: inherit; font: inherit; padding: 6px 8px; }
+.char-kind:focus { border-color: var(--accent); outline: none; }

@@ -19,6 +19,8 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `Runner` thread per batch sharing `Slots`; `mf studio --lan` (studio-lan.bat) binds 0.0.0.0: wifi guests
   need `/?key=<output/lan-key.txt>` once (cookie `studio_key`), loopback keeps the Host check; front end in `web/` (vanilla JS, Vietnamese copy, Be Vietnam Pro)
 - `library.py` JSON store for characters/films (output/characters, output/films), `new_id`
+- `kinds.py` character kind nguoi|con-vat|do-vat (`guess` from name/description, `of`): animals/objects get their own
+  lock/angle/portrait prompts, no human ANATOMY/REAL_SKIN, skipped by likeness; char `kind`, identity entry `kind`
 - `characters.py` faces -> 4 angles via Muse images (`make_angles`, `face_refs(size=)` real photo first), voice lock (`set_voice`, `voice_from_clip`, `voice_ref`)
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)

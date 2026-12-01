@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import kinds
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .library import Library, new_id as _new_id
@@ -42,8 +43,8 @@ ANGLE_PROMPT = (
 
 
 def new_character(lib: Library, name: str, description: str, photos: list[tuple[bytes, str]],
-                  voice_desc: str = "") -> dict:
-    """photos: (raw bytes, extension like '.jpg')."""
+                  voice_desc: str = "", kind: str = "") -> dict:
+    """photos: (raw bytes, extension like '.jpg'). kind: kinds.KINDS, "" = guess from name/description."""
     name = name.strip()
     if not name:
         raise FactoryError("Nhân vật cần có tên")
@@ -53,6 +54,7 @@ def new_character(lib: Library, name: str, description: str, photos: list[tuple[
     folder = lib.char_dir(cid)
     folder.mkdir(parents=True, exist_ok=True)
     char = {"id": cid, "name": name[:40], "description": description.strip()[:400],
+            "kind": kinds.guess(name, description, kind),
             "voice_desc": voice_desc.strip()[:200], "photos": [], "angles": [], "sheet": None,
             "sheet_status": "idle", "sheet_error": None, "sheet_progress": "", "voice": None,
             "voice_from": "", "consent": True, "created": time.time()}
@@ -122,7 +124,11 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
     if not photos:
         raise FactoryError("Nhân vật chưa có ảnh")
     wanted = [a for a in ANGLES if not views or a[0] in views]
-    desc = f"Trang phục và đặc điểm: {char['description']}. " if char.get("description") else ""
+    kind = kinds.of(char)
+    desc = (f"{'Trang phục và đặc điểm' if kind == kinds.HUMAN else 'Đặc điểm'}: {char['description']}. "
+            if char.get("description") else "")
+    template = {kinds.ANIMAL: kinds.ANIMAL_ANGLE_PROMPT, kinds.OBJECT: kinds.OBJECT_ANGLE_PROMPT}.get(kind, ANGLE_PROMPT)
+    views_for = kinds.VIEWS.get(kind) or {}
     angles = {a["view"]: a for a in char.get("angles") or []}
     lib.update_character(cid, sheet_status="working", sheet_error=None, sheet_progress=f"0/{len(wanted)}")
     try:
@@ -132,9 +138,9 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
             if key != "chinh-dien" and front and (folder / front["file"]).is_file():
                 refs = [folder / front["file"], *photos[:3]]  # keep angles consistent with the front view
             tokens = "".join(f"[图{n}]" for n in range(1, len(refs) + 1))
-            task = client.create_image(ANGLE_PROMPT.format(view=view, tokens=tokens, desc=desc),
+            task = client.create_image(template.format(view=views_for.get(key, view), tokens=tokens, desc=desc),
                                        [reference_for_api(str(p), folder) for p in refs],
-                                       "9:16" if key == "toan-than" else "3:4")
+                                       _angle_aspect(kind, key))
             dest = folder / f"goc-{key}.webp"
             _wait_image(client, task, dest, poll, timeout)
             angles[key] = {"view": key, "file": dest.name}
@@ -145,6 +151,15 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
     except (ApiError, FactoryError, OSError, ValueError) as exc:
         lib.update_character(cid, sheet_status="failed", sheet_error=str(exc)[:300], sheet_progress="")
         raise FactoryError(f"Chưa tạo được ảnh nhiều góc: {exc}") from None
+
+
+def _angle_aspect(kind: str, key: str) -> str:
+    """People stand tall (9:16 full body); a four-legged animal seen from the side is wide."""
+    if key == "toan-than" and kind == kinds.HUMAN:
+        return "9:16"
+    if kind == kinds.ANIMAL and key in ("nghieng-trai", "toan-than"):
+        return "4:3"
+    return "3:4"
 
 
 def _wait_image(client: MuseClient, task: str, dest: Path, poll: Callable[[float], object],

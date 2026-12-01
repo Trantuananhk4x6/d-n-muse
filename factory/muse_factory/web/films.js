@@ -108,6 +108,8 @@ function face(c, size = "") {
 
 const charPost = async (c, verb, body, msg) => { const r = await post(`/api/characters/${c.id}/${verb}`, body, msg); refreshCharacters(true); return r; };
 
+const KINDS = [["nguoi", "Người"], ["con-vat", "Con vật"], ["do-vat", "Đồ vật"]];
+
 function characterCard(c) {
   const state = c.busy ? `Đang vẽ các góc ${c.sheet_progress || ""}`.trim()
     : c.sheet_status === "failed" ? "Chưa vẽ được góc, thử lại"
@@ -128,6 +130,10 @@ function characterCard(c) {
   const desc = h("textarea", { class: "char-desc", rows: 2, "aria-label": "Ngoại hình, trang phục",
     placeholder: "Ngoại hình, trang phục", text: c.description || "",
     onchange: (e) => charPost(c, "save", { description: e.target.value }, "Đã lưu") });
+  const kindSel = h("select", { class: "char-kind", "aria-label": `${c.name} là người, con vật hay đồ vật`,
+    onchange: (e) => charPost(c, "save", { kind: e.target.value },
+      "Đã đổi loại. Bấm Vẽ lại các góc để ảnh tham chiếu đúng loại") },
+    KINDS.map(([v, t]) => h("option", { value: v, text: t, selected: (c.kind || "nguoi") === v })));
   const voiceDesc = h("input", { class: "char-voice-desc", "aria-label": "Mô tả giọng", value: c.voice_desc || "",
     placeholder: "Giọng nữ trầm, miền Bắc…", onchange: (e) => charPost(c, "save", { voice_desc: e.target.value }, "Đã lưu") });
   const images = c.images || [];
@@ -149,6 +155,7 @@ function characterCard(c) {
           text: c.sheet_status === "failed" ? "Thử lại" : images.some((i) => i.angle) ? "Vẽ lại các góc" : "Tạo nhiều góc",
           onclick: () => charPost(c, "angles", {}, "Muse đang vẽ chính diện, hai bên nghiêng và toàn thân") }),
         h("label", { class: "btn sm" }, addInput, "Thêm ảnh")),
+      h("label", { class: "char-kind-row" }, h("span", { text: "Nhân vật là" }), kindSel),
       desc,
       h("section", { class: "voice", "aria-label": "Giọng nói" },
         h("div", { class: "voice-head" }, svg(ICON.voice), h("strong", { text: c.voice_url ? "Giọng đã khoá" : "Chưa khoá giọng" }),
@@ -170,7 +177,7 @@ export async function refreshCharacters(force = false) {
   if (force) box.dataset.sig = "";
   if (!force && document.activeElement?.closest?.("#characters")) return;   // typing: keep the card
   renderOnce(box, JSON.stringify(list.map((c) => [c.id, c.sheet_status, c.sheet_progress, c.sheet_url,
-    (c.images || []).map((i) => i.name), c.voice_url, c.voice_from, c.description, c.voice_desc])), () => list.length
+    (c.images || []).map((i) => i.name), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind])), () => list.length
     ? list.map(characterCard)
     : [h("div", { class: "empty" }, h("strong", { text: "Chưa có nhân vật" }),
         "Thêm ảnh gương mặt, Muse vẽ thêm các góc và giữ đúng mặt trong mọi cảnh.")]);
@@ -200,10 +207,10 @@ takeFiles($("#voice-input").closest("label"), (files) => {
 $("#char-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  if (!faces.length) { toast("Thêm ít nhất 1 ảnh gương mặt", true); return; }
+  if (!faces.length) { toast("Thêm ít nhất 1 ảnh nhân vật", true); return; }
   const voiceFile = $("#voice-input").files[0];
   const btn = e.submitter; btn.disabled = true;
-  const res = await post("/api/characters", { name: fd.get("name"), description: fd.get("description"),
+  const res = await post("/api/characters", { name: fd.get("name"), description: fd.get("description"), kind: fd.get("kind"),
     voice_desc: fd.get("voice_desc"), voice: voiceFile ? await readFile(voiceFile) : null,
     consent: fd.get("consent") === "on", photos: faces }, "Đã tạo nhân vật. Muse đang vẽ các góc.");
   btn.disabled = false;
@@ -568,6 +575,10 @@ function identityCharacter(f, c) {
   const look = h("textarea", { class: "id-look", rows: 3, "aria-label": `Ngoại hình, trang phục cố định của ${c.name}`,
     placeholder: "Tuổi, khuôn mặt, kiểu tóc, vóc dáng, trang phục cố định", text: c.look || "",
     onchange: (e) => identityEdit({ kind: "character", name: c.name, look: e.target.value }, "Đã lưu mô tả") });
+  const subject = h("select", { class: "id-role", "aria-label": `${c.name} là người, con vật hay đồ vật`,
+    disabled: !!c.member,   // a cast member's kind is set on its character card
+    onchange: (e) => identityEdit({ kind: "character", name: c.name, subject: e.target.value }, "Đã đổi loại") },
+    KINDS.map(([v, t]) => h("option", { value: v, text: t, selected: (c.subject || "nguoi") === v })));
   const role = h("select", { class: "id-role", "aria-label": `Vai ${c.name} do ai đóng`,
     onchange: (e) => identityEdit({ kind: "character", name: c.name, cid: e.target.value },
       e.target.value ? "Đã gán diễn viên" : "Muse sẽ tự vẽ nhân vật này") },
@@ -580,6 +591,7 @@ function identityCharacter(f, c) {
       h("div", { class: "id-head" }, h("strong", { text: c.name }), h("span", { class: "id-count", text: `${c.scenes} cảnh` })),
       identityStatus(c, "character", f),
       h("label", { class: "id-field" }, h("span", { text: "Vai do" }), role),
+      h("label", { class: "id-field" }, h("span", { text: "Là" }), subject),
       look,
       h("div", { class: "id-actions" },
         c.member ? null : h("button", { class: "btn sm", type: "button", disabled: c.status === "working",

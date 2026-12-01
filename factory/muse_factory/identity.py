@@ -17,6 +17,7 @@ import unicodedata
 from pathlib import Path
 from typing import Callable
 
+from . import kinds
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .library import Library
@@ -30,15 +31,18 @@ LOCATION_PROMPT = ("Ảnh toàn cảnh tham chiếu bối cảnh phim, không c�
                    "Khung {aspect}, ảnh thật sắc nét, ánh sáng đúng thời điểm. Không chữ, không logo.")
 
 ANALYZE_PROMPT = """Đọc phân cảnh phim "{title}" dưới đây và lập BỘ NHẬN DIỆN để mọi cảnh quay đồng nhất.
-1. "characters": mọi nhân vật có tên hoặc vai cố định (kể cả vai phụ lặp lại như "Bà Năm"). "look" phải cố định
-   suốt phim: giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định (màu, kiểu). Nhân vật có sẵn:
+1. "characters": mọi nhân vật có tên hoặc vai cố định (kể cả vai phụ lặp lại như "Bà Năm"), kể cả CON VẬT và
+   ĐỒ VẬT đóng vai nhân vật. "kind": "nguoi" | "con-vat" | "do-vat" (con mèo là "con-vat", không phải người).
+   "look" cố định suốt phim. Người: giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định.
+   Con vật: loài, giống, màu lông, hoa văn, kích thước, phụ kiện (vòng cổ...); không tả như người.
+   Đồ vật: loại đồ, hình dáng, màu, chất liệu, kích thước. Nhân vật có sẵn:
 {cast}
 2. "locations": mọi bối cảnh lặp lại. "look" mô tả cố định: không gian, đồ đạc chính, màu tường/sàn, ánh sáng
    chủ đạo. Gộp các cách gọi khác nhau của cùng một nơi vào "aliases".
 3. "scenes": với mỗi id cảnh, ghi "location" (đúng tên trong locations) và "characters" (đúng tên trong characters).
 Phân cảnh (id | bối cảnh | nhân vật/người nói | hình ảnh):
 {scenes}
-Trả về JSON: {{"characters": [{{"name": "...", "look": "..."}}], "locations": [{{"name": "...", "look": "...",
+Trả về JSON: {{"characters": [{{"name": "...", "kind": "nguoi", "look": "..."}}], "locations": [{{"name": "...", "look": "...",
 "aliases": ["..."]}}], "scenes": {{"<id>": {{"location": "...", "characters": ["..."]}}}}}}"""
 
 
@@ -61,6 +65,8 @@ def _clean_entries(items: object, limit: int, extra_keys: tuple[str, ...] = ()) 
             continue
         seen.add(name.lower())
         entry = {"name": name, "look": str(item.get("look") or "").strip()[:500]}
+        if "kind" in extra_keys:
+            entry["kind"] = kinds.guess(name, entry["look"], item.get("kind"))
         if "aliases" in extra_keys:
             entry["aliases"] = [str(a).strip()[:60] for a in item.get("aliases") or [] if str(a).strip()][:6]
         out.append(entry)
@@ -74,11 +80,14 @@ def merge(film: dict, characters: object, locations: object, cast: list[dict]) -
     ident = film.get("identity") or empty()
     by_name = {c["name"].lower(): c for c in ident["characters"]}
     cast_by_name = {c["name"].lower(): c for c in cast}
-    for entry in _clean_entries(characters, MAX_CHARACTERS):
+    for entry in _clean_entries(characters, MAX_CHARACTERS, ("kind",)):
         old = by_name.get(entry["name"].lower())
         member = cast_by_name.get(entry["name"].lower())
+        if member:
+            entry["kind"] = kinds.of(member)   # the library character's kind is the user's choice
         if old:
             old["look"] = old.get("look") or entry["look"]
+            old["kind"] = kinds.normalize(old.get("kind")) or entry["kind"]
             continue
         ident["characters"].append({**entry, "cid": member["id"] if member else None, "portrait": None,
                                     "status": "idle", "error": None})
@@ -86,7 +95,7 @@ def merge(film: dict, characters: object, locations: object, cast: list[dict]) -
     for member in cast:  # cast always present, even if the writer forgot them
         if member["name"].lower() not in by_name:
             ident["characters"].append({"name": member["name"], "look": member.get("description") or "",
-                                        "cid": member["id"], "portrait": None, "status": "idle", "error": None})
+                                        "kind": kinds.of(member), "cid": member["id"], "portrait": None, "status": "idle", "error": None})
     loc_names = {loc["name"].lower(): loc for loc in ident["locations"]}
     for entry in _clean_entries(locations, MAX_LOCATIONS, ("aliases",)):
         old = loc_names.get(entry["name"].lower())
@@ -185,7 +194,8 @@ def draw(lib: Library, client: MuseClient, fid: str, style: str, only: list[str]
         try:
             entry = _get(lib.film(fid), kind, name)
             if kind == "c":
-                prompt = PORTRAIT_PROMPT.format(name=name, look=entry.get("look") or "", style=style)
+                prompt = kinds.PORTRAIT.get(kinds.of(entry), PORTRAIT_PROMPT).format(
+                    name=name, look=entry.get("look") or "", style=style)
                 task = client.create_image(prompt, [], "3:4")
             else:
                 prompt = LOCATION_PROMPT.format(name=name, look=entry.get("look") or "", style=style,
@@ -233,12 +243,15 @@ def edit(lib: Library, fid: str, body: dict) -> dict:
             if any(i["name"].lower() == name.lower() for i in items):
                 raise FactoryError("Tên này đã có")
             entry = {"name": name[:40], "look": str(body.get("look") or "")[:500], "status": "idle", "error": None}
-            entry.update({"cid": None, "portrait": None} if kind == "c" else {"image": None, "aliases": []})
+            entry.update({"cid": None, "portrait": None, "kind": kinds.guess(name, entry["look"], body.get("subject"))}
+                         if kind == "c" else {"image": None, "aliases": []})
             items.append(entry)
         else:
             entry = _get(film, kind, name)
             if body.get("look") is not None:
                 entry["look"] = str(body["look"]).strip()[:500]
+            if kind == "c" and kinds.normalize(body.get("subject")):
+                entry["kind"] = kinds.normalize(body.get("subject"))   # "kind" is taken: character|location
         film["identity"] = ident
         return lib.save_film(film)
 

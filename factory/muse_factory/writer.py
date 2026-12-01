@@ -17,7 +17,7 @@ import time
 from typing import Callable
 
 from .client import ApiError, MuseClient
-from . import identity
+from . import identity, kinds
 from .errors import FactoryError, is_transient, vi_reason
 from .library import Library
 
@@ -263,16 +263,26 @@ def clean_episode(raw: dict, cast_names: dict[str, str], number: int) -> dict:
     return episode
 
 
+def _kind_note(char: dict) -> str:
+    """Tell the writer a cat is a cat: it acts like the animal (or object), not a person."""
+    kind = kinds.of(char)
+    if kind == kinds.ANIMAL:
+        return " (CON VẬT, không phải người: hành động, phản ứng như con vật thật; chỉ nói nếu phim cho thú biết nói)"
+    if kind == kinds.OBJECT:
+        return " (ĐỒ VẬT, không phải người: chỉ cử động hay nói nếu câu chuyện cần)"
+    return ""
+
+
 def _cast(lib: Library, film: dict) -> tuple[list[dict], dict[str, str], str]:
     """Cast members + characters of the film's identity bible: their names are the only
     names a scene may list, and their fixed looks/outfits are shown to the writer."""
     cast = [lib.character(c) for c in film["cast"] if lib.char_dir(c).exists()]
     names = {c["name"].lower(): c["name"] for c in cast}
-    lines = [f"- {c['name']}: {c.get('description') or 'không mô tả'}" for c in cast]
+    lines = [f"- {c['name']}{_kind_note(c)}: {c.get('description') or 'không mô tả'}" for c in cast]
     for c in (film.get("identity") or {}).get("characters") or []:
         if c["name"].lower() not in names:
             names[c["name"].lower()] = c["name"]
-            lines.append(f"- {c['name']}: {c.get('look') or ''}")
+            lines.append(f"- {c['name']}{_kind_note(c)}: {c.get('look') or ''}")
     text = "\n".join(lines) or "- (chưa có nhân vật cố định; tự đặt vai, dùng tên vai như \"Cô gái\", \"Ông chủ\")"
     locs = (film.get("identity") or {}).get("locations") or []
     if locs:

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import identity
+from . import identity, kinds
 from .characters import face_refs, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
@@ -115,6 +115,17 @@ def expression(scene: dict) -> str:
     faces = min(hits, key=lambda h: h[0])[1]
     seed = str(scene.get("id") or scene.get("shot") or "")
     return faces[int(hashlib.sha256(seed.encode()).hexdigest(), 16) % len(faces)]
+
+
+def animal_expression(scene: dict) -> str:
+    """Body language for an animal close-up: ears, tail, posture instead of a human face."""
+    size = (scene.get("size") or "").lower()
+    if not ("cận" in size or "đặc tả" in size):
+        return ""
+    mood = (scene.get("mood") or "").lower()
+    hits = [(m.start(), key) for key, (words, _faces) in EXPRESSIONS.items() if key in kinds.ANIMAL_CUES
+            for w in words if (m := re.search(rf"(?<!\w){re.escape(w)}(?!\w)", mood))]
+    return kinds.ANIMAL_CUES[min(hits)[1]] if hits else ""
 
 
 SCENE_SECONDS = 9.7       # a 10 s clip after frozen-frame trims and the 0.3 s cross-dissolve
@@ -310,11 +321,25 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
         1 if scene.get("dialogue") and not for_image else 0) - (1 if style_clip and not for_image else 0)
     per_char = max(1, min(3, avail // max(1, len(people))))
     faces = 0
+    present: set[str] = set()      # kinds on screen: people, animals, objects get their own rules
+    kind_of: dict[str, str] = {}
     for person in people:
         member = by_id.get(person.get("cid") or "")
         refs = (face_refs(lib, member, per_char, scene.get("size") or "") if member
                 else identity.ref_paths(lib, film, person, "c"))[:max(0, avail - faces)]
         look = person.get("look") or (member.get("description") if member else "") or ""
+        kind = kinds.of(person, member)
+        present.add(kind)
+        kind_of[person["name"]] = kind
+        if kind != kinds.HUMAN:     # a cat stays a cat: no faces, hands, skin or clothes language
+            if refs:
+                tokens = "".join(f"[图{offset + faces + k + 1}]" for k in range(len(refs)))
+                faces += len(refs)
+                images.extend(refs)
+                lines.append(kinds.lock_line(kind, person["name"], tokens, look, kinds.scope_line(kind, tokens)))
+            else:
+                lines.append(kinds.plain_line(kind, person["name"], look))
+            continue
         outfit = f" Ngoại hình và trang phục cố định: {look}." if look else ""
         if refs:
             tokens = "".join(f"[图{offset + faces + k + 1}]" for k in range(len(refs)))
@@ -330,7 +355,8 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
                          f"giữ nguyên, không biến thành người).{outfit}{scope} Giữ nguyên suốt bối cảnh.")
         elif look:
             lines.append(f"NHÂN VẬT {person['name']}:{outfit} Giữ đúng như vậy ở mọi cảnh.")
-    face = expression(scene) if people else ""
+    face = (expression(scene) if kinds.HUMAN in present else
+            animal_expression(scene) if kinds.ANIMAL in present else "")
     if face:
         lines.append(f"BIỂU CẢM: {face}.")
     if faces and chain and not keyframe and not for_image:
@@ -355,7 +381,7 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
     speaker = scene.get("speaker") or ""
     if scene.get("dialogue") and speaker and not for_image:
         lines.append(f'THOẠI CHÍNH XÁC (tiếng Việt): {speaker} nói "{scene["dialogue"]}". '
-                     "Khẩu hình khớp lời, chỉ người này nói.")
+                     "Khẩu hình khớp lời, chỉ người này nói." + kinds.speech_line(kind_of.get(speaker, "")))
         char = chars.get(speaker)
         voice = voice_ref(lib, char) if char else None
         if voice:
@@ -365,8 +391,9 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
         elif char and char.get("voice_desc"):
             lines.append(f"GIỌNG {speaker}: {char['voice_desc']}.")
     hard: list[str] = []   # strong constraints get a paragraph of their own: inline ones get ignored
-    if people:
+    if kinds.HUMAN in present:
         hard.append(ANATOMY + ("" if (film.get("style") or "") in ("hoat-hinh-3d", "anime") else " " + REAL_SKIN))
+    hard.extend(kinds.body_lines(present))
     if not for_image:
         if scene.get("link"):
             lines.append(f"NỐI VỚI CẢNH TRƯỚC: {scene['link']}.")
@@ -494,9 +521,7 @@ def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) 
             common = dict(aspect=film["aspect"], duration=duration, images=tuple(refs),
                           after=prev if chain else "", chain=chain)
             specs.append(JobSpec(job_id=job, prompt=prompt, group=f"tap{e_no:02d}", order=s_no, **common))
-            body, sep, rules = prompt.rpartition("
-
-")   # take note before the hard-constraints paragraph
+            body, sep, rules = prompt.rpartition("\n\n")   # take note before the hard-constraints paragraph
             for k, take in enumerate(scene.get("takes") or [], start=2):
                 note = f" PHIÊN BẢN {k}: cùng nội dung, diễn xuất và góc máy khác một chút."
                 specs.append(JobSpec(job_id=take, order=s_no, group="",
