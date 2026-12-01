@@ -77,7 +77,32 @@ function composer() {
   return h("div", { class: "song-form" },
     field("Mô tả bài nhạc", brief),
     h("div", { class: "field-row" }, field("Phong cách", style), field("Độ dài", secs), field("Tên", name), go),
+    h("div", { class: "inst-state", id: "inst-state", "aria-live": "polite" }),
     h("p", { class: "hint", text: "Nhạc không lời, AI soạn hợp âm, nhịp và cao trào rồi tự chơi và master. Bạn toàn quyền sử dụng." }));
+}
+
+// real instruments (CC0 recordings): what plays the songs, and the one-time download
+const INST_NAMES = { piano: "piano", violins: "violin", cellos: "cello", pizz: "dây gảy", harp: "đàn hạc",
+  glock: "chuông", tranh: "đàn tranh" };
+function renderInstruments() {
+  const box = $("#inst-state");
+  const s = data.instruments || {};
+  renderOnce(box, JSON.stringify([s.ready, s.busy, s.done, s.total, s.error]), () => {
+    if (s.ready) {
+      const names = (s.instruments || []).map((k) => INST_NAMES[k]).filter(Boolean).join(", ");
+      return [h("span", { class: "inst-dot on", "aria-hidden": "true" }),
+        h("span", { text: `Đang chơi bằng nhạc cụ thu âm thật: ${names}, trống và bộ gõ thật.` })];
+    }
+    if (s.busy) {
+      const pct = s.total ? Math.round(s.done / s.total * 100) : 0;
+      return [h("span", { text: `Đang tải bộ nhạc cụ thật ${pct}%` }),
+        h("progress", { max: 100, value: pct, "aria-label": "Tiến độ tải bộ nhạc cụ" })];
+    }
+    return [h("span", { class: "inst-dot", "aria-hidden": "true" }),
+      h("span", { text: s.error || "Bài nhạc đang chơi bằng nhạc cụ tổng hợp. Tải bộ nhạc cụ thu âm thật để piano, dây, trống nghe như thật." }),
+      h("button", { class: "btn sm", type: "button", text: `Tải bộ nhạc cụ thật (~${s.size_mb || 160} MB, một lần)`,
+        onclick: () => act("/api/music/instruments", "Đang tải bộ nhạc cụ thật") })];
+  });
 }
 
 function renderStyles() {
@@ -304,6 +329,7 @@ export async function refreshMusic() {
   if (!built) build();
   try { data = await api("/api/music"); } catch (e) { toast(e.message, true); return; }
   renderStyles();
+  renderInstruments();
   $("#songs-meta").textContent = data.tracks.length ? `${data.tracks.length} bài` : "";
   renderOnce($("#songs"), JSON.stringify(data.tracks.map((t) => [t.id, t.status, t.step, t.name, t.url])), () =>
     data.tracks.length ? data.tracks.map(trackCard)

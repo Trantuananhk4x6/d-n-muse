@@ -82,6 +82,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Nhạc & Giọng (web/music.js|css, view `#nhac`): `audio.py` (ffmpeg+stdlib: onset flux, Ellis DP beats,
   downbeats from bass, bar energy = loudness + busyness, `find_sections`, speech `silences`/`speech_pieces`, `cut`);
   `synth.py` stdlib synth (STYLES, cached notes, stems -> ffmpeg master, two-pass linear loudnorm keeps the build);
+  `instruments.py` real CC0 recordings (VCSL + VSCO 2 CE: piano, violin/cello sections, pizz, harp, glock,
+  đàn tranh, snare/hat/clap/shaker/tom/cymbals/timpani) downloaded once to output/nhac-cu (`install`, Studio
+  POST /api/music/instruments); `synth.note`/`drum` play them when `instruments.ready()` (cache key includes it),
+  else synth voices (`STAND_IN`); `OCTAVE_FIX` = measured octave of VSCO strings/tranh/glock names; `HIT_SECONDS`
+  trims room tails. Styles `dangian` (đàn tranh, pentatonic) and `piano`; cinematic adds harp `arp` + timpani;
   `music.py` library output/nhac/<id>/track.json (`plan_score` writer JSON -> `normalize_score`/`fit_bars`,
   `fallback_score`, `score_grid` exact grid, `compose` chore `music-<id>`, uploads analysed by `musicqc-<id>`);
   `beatvideo.py` projects output/<mv|gn>-<id>/project.json: mv = `cut_plan` (shots on bar lines, short in big

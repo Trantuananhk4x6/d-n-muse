@@ -19,6 +19,7 @@ import wave
 from functools import lru_cache
 from pathlib import Path
 
+from . import instruments
 from .media import _ffmpeg, require
 
 SR = 24000
@@ -38,13 +39,17 @@ STYLES: dict[str, dict] = {
     "edm": {"label": "EDM sôi động", "bpm": (120, 128), "drums": "four", "bass": "offbeat", "keys": "pluck16",
             "pad": "supersaw", "lead": "square", "swing": 0.0, "pump": True, "minor": True},
     "cinematic": {"label": "Điện ảnh hùng tráng", "bpm": (64, 90), "drums": "epic", "bass": "drone",
-                  "keys": "piano4", "pad": "strings", "lead": "strings", "swing": 0.0, "minor": True},
+                  "keys": "piano4", "pad": "strings", "lead": "strings", "arp": "harp", "swing": 0.0, "minor": True},
     "acoustic": {"label": "Acoustic mộc", "bpm": (82, 108), "drums": "soft", "bass": "root5", "keys": "strum",
                  "pad": "soft", "lead": "whistle", "swing": 0.08, "minor": False},
     "ballad": {"label": "Ballad cảm xúc", "bpm": (60, 76), "drums": "ballad", "bass": "sub", "keys": "piano8",
                "pad": "strings", "lead": "piano", "swing": 0.0, "minor": False},
-    "vui": {"label": "Vui tươi, lễ hội", "bpm": (108, 128), "drums": "pop", "bass": "pulse", "keys": "pluck8",
-            "pad": "saw", "lead": "bell", "swing": 0.0, "minor": False, "scale": "penta"},
+    "vui": {"label": "Vui tươi, lễ hội", "bpm": (108, 128), "drums": "pop", "bass": "pulse", "keys": "pizz8",
+            "pad": "saw", "lead": "glock", "swing": 0.0, "minor": False, "scale": "penta"},
+    "dangian": {"label": "Dân tộc Việt (đàn tranh)", "bpm": (70, 96), "drums": "soft", "bass": "root5",
+                "keys": "tranh", "pad": "soft", "lead": "tranh", "swing": 0.0, "minor": False, "scale": "penta"},
+    "piano": {"label": "Piano mộc, sâu lắng", "bpm": (60, 80), "drums": "none", "bass": "drone", "keys": "piano8",
+              "pad": "strings", "lead": "piano", "swing": 0.0, "minor": False, "quiet_pad": True},
 }
 
 
@@ -108,8 +113,26 @@ def highpass(x: list[float]) -> list[float]:
 
 
 # ---- instruments (cached per pitch and length) -------------------------------------------
-@lru_cache(maxsize=512)
+# synth voices played by a real recording when the instrument set is installed (instruments.py)
+REAL = {"piano": "piano", "bell": "glock", "glock": "glock", "pizz": "pizz", "harp": "harp", "tranh": "tranh"}
+# voices that only exist as recordings: what plays them without the set
+STAND_IN = {"pizz": "pluck", "harp": "guitar", "tranh": "guitar", "glock": "bell"}
+REAL_HITS = ("snare", "rim", "hat", "openhat", "clap", "shaker", "tom", "crash", "bassdrum", "timpani")
+HIT_STAND_IN = {"bassdrum": "kick", "timpani": "tom"}
+
+
 def note(kind: str, midi: int, n: int) -> tuple[float, ...]:
+    return _note(kind, midi, n, instruments.ready())
+
+
+@lru_cache(maxsize=512)
+def _note(kind: str, midi: int, n: int, real: bool) -> tuple[float, ...]:
+    if real:
+        inst = ("cellos" if midi < 55 else "violins") if kind == "strings" else REAL.get(kind)
+        sound = instruments.pitched(inst, midi, n) if inst else None
+        if sound is not None:
+            return tuple(x * 0.7 for x in sound)
+    kind = STAND_IN.get(kind, kind)
     hz = freq(midi)
     if kind == "ep":                     # FM electric piano: bright attack, mellow body
         out = []
@@ -164,8 +187,21 @@ def note(kind: str, midi: int, n: int) -> tuple[float, ...]:
     raise ValueError(kind)
 
 
-@lru_cache(maxsize=32)
-def drum(kind: str) -> tuple[float, ...]:
+def drum(kind: str, variant: int = 0) -> tuple[float, ...]:
+    return _drum(kind, variant, instruments.ready())
+
+
+@lru_cache(maxsize=64)
+def _drum(kind: str, variant: int, real: bool) -> tuple[float, ...]:
+    if real and kind in REAL_HITS:
+        sound = instruments.hit(kind, variant)
+        if sound is not None:
+            return sound
+    if real and kind == "riser":                # a cymbal swell peaking on the downbeat
+        sound = instruments.hit("swell")
+        if sound is not None:
+            return sound[:int(1.8 * SR)]
+    kind = HIT_STAND_IN.get(kind, kind)
     if kind == "kick":
         n = int(0.42 * SR)
         out, ph = [], 0.0
@@ -283,7 +319,8 @@ DRUMS = {   # 16th-step positions per bar
     "boombap": {"kick": (0, 7, 10), "snare": (4, 12), "hat": (0, 2, 4, 6, 8, 10, 12, 14)},
     "soft": {"kick": (0, 8), "rim": (4, 12), "shaker": tuple(range(0, 16, 2))},
     "ballad": {"kick": (0, 8, 10), "snare": (4, 12), "hat": (0, 4, 8, 12)},
-    "epic": {"tom": (0, 6, 8, 11, 14), "kick": (0, 8)},
+    "epic": {"timpani": (0, 6, 8, 11, 14), "bassdrum": (0, 8), "kick": (0, 8)},
+    "none": {},
 }
 
 
@@ -331,7 +368,7 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
         level = sec["level"]
         chords = [parse_chord(c, key, minor) for c in sec["chords"]] or [parse_chord("i" if minor else "I", key, minor)]
         rising = si + 1 < len(score["sections"]) and score["sections"][si + 1]["level"] == "high" and level != "high"
-        if level == "high" and prev_level != "high" and si:
+        if level == "high" and prev_level != "high" and si and style["drums"] != "none":
             mix.add("drums", t0, drum("crash"), 0.9)
         for b in range(sec["bars"]):
             bs = t0 + b * bar
@@ -339,7 +376,7 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
             tones = voicing(root, iv)
             n_bar = int(bar * SR)
             # pad: the whole bar (quiet in calm sections, gone in the busiest acoustic ones)
-            pad_gain = {"low": 0.6, "mid": 0.65, "high": 0.8}[level]
+            pad_gain = {"low": 0.6, "mid": 0.65, "high": 0.8}[level] * (0.45 if style.get("quiet_pad") else 1.0)
             for m in tones:
                 mix.add("pad", bs, note(style["pad"], m, n_bar + int(0.4 * SR)), pad_gain)
             # keys pattern
@@ -354,6 +391,16 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                 for k in range(per if level != "low" else 4):
                     m = seq[k % len(seq)] + (12 if level == "high" and k % 4 == 3 else 0)
                     mix.add("keys", bs + k * (4 / per) * beat, note("piano", m, int(1.6 * beat * SR)), 0.75)
+            elif keys in ("pizz8", "tranh"):      # plucked strings: broken chords in eighths
+                inst = "pizz" if keys == "pizz8" else "tranh"
+                seq = tones + [tones[0] + 12, tones[1] + 12, tones[2] + 12 if len(tones) > 2 else tones[0] + 12]
+                order = (0, 2, 1, 3, 2, 4, 3, 1) if level != "low" else (0, 2, 4, 2)
+                per = len(order)
+                for k, idx in enumerate(order):
+                    m = seq[idx % len(seq)]
+                    mix.add("keys", step_time(bs, k * 16 // per) + rng.uniform(0, 0.008),
+                            note(inst, m, int((1.2 if inst == "tranh" else 0.5) * beat * SR)),
+                            rng.uniform(0.55, 0.7) if k % 2 else 0.75)
             elif keys.startswith("pluck"):
                 per = 16 if keys == "pluck16" and level == "high" else 8
                 seq = tones + [tones[0] + 12, tones[1] + 12]
@@ -369,6 +416,12 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                     for k, m in enumerate(order):
                         mix.add("keys", bs + at * beat + k * 0.012, note("guitar", m, int(1.4 * beat * SR)),
                                 0.45 if direction > 0 else 0.3)
+            # arpeggio layer (harp) where the song breathes
+            if style.get("arp") and level != "high":
+                up = tones + [tones[0] + 12, tones[1] + 12]
+                for k in range(8):
+                    m = up[k % len(up)] + (12 if k >= len(up) else 0)
+                    mix.add("keys", bs + k * beat / 2, note(style["arp"], m, int(1.5 * beat * SR)), 0.45)
             # bass
             bass = style["bass"]
             low_root = 36 + root % 12
@@ -395,13 +448,13 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                 for kind, steps in pattern.items():
                     if level == "low" and kind not in ("hat", "shaker", "rim"):
                         continue
-                    if level == "mid" and style["drums"] == "epic" and kind == "tom":
+                    if level == "mid" and style["drums"] == "epic" and kind == "timpani":
                         steps = (0, 8)
                     if level == "mid" and style["drums"] == "ballad" and kind == "snare":
                         steps = (12,)
                     for st in steps:
                         vel = rng.uniform(0.82, 1.0) * (0.6 if level == "low" else 1.0)
-                        mix.add("kick" if kind == "kick" else "drums", step_time(bs, st), drum(kind), vel)
+                        mix.add("kick" if kind == "kick" else "drums", step_time(bs, st), drum(kind, st // 2), vel)
                 if level == "high" and style["drums"] in ("four", "pop"):
                     for st in range(1, 16, 2):
                         mix.add("drums", step_time(bs, st), drum("hat"), 0.35)
@@ -410,7 +463,8 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                 if style["drums"] in ("four", "pop", "boombap"):
                     for k in range(8, 16):
                         mix.add("drums", bs + (8 + (k - 8)) * beat / 4, drum("snare"), 0.25 + 0.06 * (k - 8))
-                mix.add("drums", bs + bar - 1.8, drum("riser"), 0.8)
+                if style["drums"] != "none":
+                    mix.add("drums", bs + bar - 1.8, drum("riser"), 0.8)
             # hook melody in the big sections
             if level == "high" and style.get("lead"):
                 for at, length, deg in hook:
@@ -480,7 +534,7 @@ def master(stems: dict[str, Path], dest: Path, seconds: float, style: str) -> Pa
     try:
         _ffmpeg([*args, "-filter_complex", ";".join(graph), "-map", "[out]", "-c:a", "pcm_s16le",
                  "-t", f"{seconds:.3f}", str(mixed)], 600, "trộn nhạc")
-        _ffmpeg(["-i", str(mixed), "-af", loudness_filter(mixed), "-ar", "44100", "-c:a", "aac", "-b:a", "192k",
+        _ffmpeg(["-i", str(mixed), "-af", loudness_filter(mixed) + ",alimiter=limit=0.7:attack=2:release=60:level=false", "-ar", "44100", "-c:a", "aac", "-b:a", "192k",
                  str(tmp)], 600, "chuẩn âm lượng nhạc")
     finally:
         mixed.unlink(missing_ok=True)

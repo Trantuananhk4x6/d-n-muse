@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from muse_factory import instruments, synth
+
+
+def tone(dest: Path, hz: float, seconds: float = 1.0) -> None:
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    f"sine=frequency={hz}:duration={seconds}:sample_rate=44100", "-ac", "2", str(dest)],
+                   check=True, capture_output=True)
+
+
+def zero_crossings_hz(sound: tuple[float, ...]) -> float:
+    body = sound[1000:9000]
+    crossings = sum(1 for a, b in zip(body, body[1:]) if a <= 0 < b)
+    return crossings / (len(body) / synth.SR)
+
+
+class NoteNameTest(unittest.TestCase):
+    def test_note_names_in_sample_files(self) -> None:
+        self.assertEqual(instruments.note_midi("UR1_C4_mf_RR1.wav"), 60)
+        self.assertEqual(instruments.note_midi("VlnEns_susVib_F#3_v1.wav"), 54)
+        self.assertEqual(instruments.note_midi("b2_mf_1.wav"), 47)            # lower-case note
+        self.assertEqual(instruments.note_midi("KSHarp_A2_mf.wav"), 45)       # "Harp" is not a note
+        with self.assertRaises(ValueError):
+            instruments.note_midi("Clap_rr1.wav")
+
+    def test_every_pitched_file_names_a_note(self) -> None:
+        for kind, (_repo, _folder, names) in instruments.PITCHED.items():
+            for name in names:
+                self.assertGreater(instruments.note_midi(name), 20, (kind, name))
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class InstallTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "nhac-cu"
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(instruments.setup, None)
+
+    def fake_fetch(self, url: str, dest: Path) -> None:
+        # a "recording" of A3 for the strings set (named A2: the VSCO octave), a click for drums
+        tone(dest, 220.0 if "Violin" in url else 1000.0, 1.0)
+
+    def test_install_then_synth_plays_the_recordings(self) -> None:
+        pack = {"violins": ("vsco", "Strings/Violin Section/susVib", ("VlnEns_susVib_A2_v1.wav",))}
+        hits = {"snare": ("vcsl", "Membranophones/Snare", ("Snare_v1.wav",))}
+        with mock.patch.object(instruments, "PITCHED", pack), mock.patch.object(instruments, "HITS", hits):
+            instruments.setup(self.root)
+            self.assertFalse(instruments.ready())
+            self.assertEqual(synth.note("strings", 57, 2000), synth._note("strings", 57, 2000, False))
+            seen: list[tuple[int, int]] = []
+            data = instruments.install(self.root, lambda done, total: seen.append((done, total)), self.fake_fetch)
+        self.assertEqual(seen[-1], (2, 2))
+        self.assertEqual(data["pitched"]["violins"][0][0], 57)       # named A2 + the measured octave = A3
+        self.assertTrue(instruments.ready())
+        self.assertFalse((self.root / "_tai").exists())
+        real = synth.note("strings", 57, 12000)                      # A3 from the recording itself
+        self.assertAlmostEqual(zero_crossings_hz(real), 220.0, delta=6)
+        up = synth.note("strings", 64, 12000)                        # E4 = the recording resampled up a fifth
+        self.assertAlmostEqual(zero_crossings_hz(up), 220.0 * 2 ** (7 / 12), delta=8)
+        self.assertEqual(len(up), 12000)
+        self.assertAlmostEqual(up[-1], 0.0, places=3)                 # released, no click
+        self.assertEqual(len(synth.drum("snare")), int(instruments.HIT_SECONDS["snare"] * synth.SR))   # the hit, room tail cut
+        self.assertEqual(len(synth.drum("timpani")), len(synth._drum("tom", 0, False)))   # stand-in
+
+    def test_install_resumes_without_downloading_again(self) -> None:
+        pack = {"piano": ("vsco", "Keys/Upright Nr1", ("UR1_A3_mf_RR1.wav",))}
+        calls: list[str] = []
+
+        def fetch(url: str, dest: Path) -> None:
+            calls.append(url)
+            tone(dest, 220.0)
+        with mock.patch.object(instruments, "PITCHED", pack), mock.patch.object(instruments, "HITS", {}):
+            instruments.install(self.root, fetch=fetch)
+            instruments.install(self.root, fetch=fetch)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Upright%20Nr1", calls[0])                     # spaces quoted in the URL
+
+
+class StylesTest(unittest.TestCase):
+    def test_new_styles_render_without_the_recordings(self) -> None:
+        instruments.setup(None)
+        from muse_factory import music
+        for style in ("dangian", "piano"):
+            score = music.normalize_score(music.fallback_score("thử", style, 20, 3), style, 20, 3)
+            with tempfile.TemporaryDirectory() as tmp:
+                stems, seconds = synth.render_stems(score, Path(tmp))
+            self.assertIn("keys", stems)
+            self.assertNotIn("drums", stems) if style == "piano" else self.assertIn("drums", stems)
+            self.assertGreater(seconds, 15)
+        self.assertEqual(music.guess_style("nhạc dân ca đàn tranh quê hương"), "dangian")
+
+
+if __name__ == "__main__":
+    unittest.main()

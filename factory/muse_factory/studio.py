@@ -61,6 +61,7 @@ from . import campaign as camp
 from . import remix as remixlib
 from . import audio, beatvideo
 from .library import new_id
+from . import instruments
 from .music import MusicLibrary, compose as compose_song, new_song, styles as music_styles
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -130,6 +131,8 @@ class Studio:
         self.lib = Library(settings)
         self.samples = SampleLibrary(settings.output_dir)
         self.songs = MusicLibrary(settings.output_dir)
+        instruments.setup(settings.output_dir / instruments.FOLDER_NAME)
+        self.inst_job: dict = {}   # real-instrument download: {"done", "total", "error"}
         self.chores: dict[str, threading.Thread] = {}  # sheet / script writers
         self.claude = ClaudeWriter(settings.output_dir / "claude.json")  # optional script writer
         # an account out of video quota is parked alone; the others keep rendering
@@ -1270,7 +1273,11 @@ class Studio:
     def _char_view(self, c: dict) -> dict:
         folder = self.lib.char_dir(c["id"])
         labels = {k: label for k, label, _ in ANGLES}
-        url = lambda n: self._media_url(folder / n) if n else None  # noqa: E731
+
+        def url(name: str | None) -> str | None:
+            """File URL with its mtime: a redrawn angle keeps its name, the browser must not show the old one."""
+            u = self._media_url(folder / name) if name else None
+            return f"{u}?v={int((folder / name).stat().st_mtime)}" if u and name else u
         analysis = c.get("analysis") or {}
         crops = [x for x in analysis.get("crops") or [] if (folder / x["file"]).is_file()] if analysis.get("human") else []
         kind = kinds.of(c)
@@ -1924,7 +1931,25 @@ class Studio:
 
     def music(self) -> dict:
         return {"tracks": [self._track_view(t) for t in self.songs.tracks()], "styles": music_styles(),
-                "projects": [self._beat_view(p) for p in self.beat_list()]}
+                "projects": [self._beat_view(p) for p in self.beat_list()],
+                "instruments": {**instruments.status(), **self.inst_job,
+                                "busy": self._busy("instruments-install")}}
+
+    def install_instruments(self) -> dict:
+        """Tải bộ nhạc cụ thật (once, in the background; no Muse account involved)."""
+        if instruments.ready():
+            return {"ok": True}
+        self.inst_job = {"done": 0, "total": 0, "error": None}
+
+        def run() -> None:
+            try:
+                instruments.install(self.s.output_dir / instruments.FOLDER_NAME,
+                                    lambda done, total: self.inst_job.update(done=done, total=total))
+            except (OSError, FactoryError, ValueError) as exc:
+                self.inst_job["error"] = f"Chưa tải xong bộ nhạc cụ: {_show_error(str(exc))}. Bấm tải lại để làm tiếp."
+                raise
+        self._chore("instruments-install", run)
+        return {"ok": True}
 
     def compose_music(self, body: dict) -> dict:
         track = new_song(self.songs, str(body.get("brief") or ""), str(body.get("style") or ""),
@@ -2591,6 +2616,8 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 m = re.match(r"^/api/campaigns/([0-9a-f]{10})/(plan|save|render|delete)$", path)
                 if m:
                     return self._json(200, studio.campaign_action(m.group(1), m.group(2), self._body()))
+                if path == "/api/music/instruments":
+                    return self._json(200, studio.install_instruments())
                 if path == "/api/music/compose":
                     return self._json(200, studio.compose_music(self._body()))
                 m = re.match(r"^/api/music/([0-9a-z]+)/(delete|save|retry)$", path)

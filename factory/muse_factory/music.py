@@ -47,7 +47,9 @@ LOOPS = {
 MAJOR_ROMAN = {"I": "I", "ii": "ii", "iii": "iii", "IV": "IV", "V": "V", "vi": "vi"}
 TEMPLATE = [("Mở đầu", 4, "low"), ("Phiên khúc", 8, "mid"), ("Điệp khúc", 8, "high"), ("Phiên khúc", 8, "mid"),
             ("Điệp khúc", 8, "high"), ("Cầu nối", 4, "low"), ("Điệp khúc", 8, "high"), ("Kết", 4, "low")]
-MOOD_STYLE = [("lofi", "lofi|thư giãn|học bài|chill|cà phê|mưa"), ("edm", "edm|sôi động|quẩy|nhảy|club|gym|tập"),
+MOOD_STYLE = [("dangian", "dân tộc|dân ca|đàn tranh|truyền thống|cổ truyền|quê hương|làng quê|áo dài|cổ trang"),
+              ("piano", "piano mộc|độc tấu|solo piano|sâu lắng|tĩnh lặng|thiền"),
+              ("lofi", "lofi|thư giãn|học bài|chill|cà phê|mưa"), ("edm", "edm|sôi động|quẩy|nhảy|club|gym|tập"),
               ("cinematic", "điện ảnh|hùng|sử thi|trailer|kịch tính|bi tráng|phim"),
               ("acoustic", "acoustic|guitar|mộc|du lịch|dã ngoại|nhẹ nhàng"),
               ("ballad", "ballad|buồn|tình cảm|lãng mạn|cưới|kỷ niệm|cảm động|piano"),

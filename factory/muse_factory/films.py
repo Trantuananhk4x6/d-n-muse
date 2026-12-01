@@ -949,9 +949,16 @@ def _voice_target(lib: Library, film: dict) -> Callable[[dict, Path], Path | Non
 
     def target(scene: dict, clip: Path) -> Path | None:
         name = scene["speaker"]
-        if ((film.get("voices") or {}).get(name.lower()) or {}).get("from") == clip.stem:
+        pilot = ((film.get("voices") or {}).get(name.lower()) or {}).get("from")
+        if pilot == clip.stem:
             return None
         ref = speaker_voice(lib, film, name, chars)
+        if ref and pilot and Path(ref) == film_voice(lib, film, name):
+            # measure the film voice on the pilot clip itself: the band-passed, loudnorm'd capture
+            # reads ~3 % off the same audio, enough to hide a real 9 % drift under the 6 % tolerance
+            raw = clip.parent / f"{pilot}{clip.suffix}"
+            if raw.is_file():
+                return raw
         return Path(ref) if ref else None
     return target
 

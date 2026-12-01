@@ -69,6 +69,10 @@ class ClassifyTest(unittest.TestCase):
             "模型未生成媒体，仅返回文本: Video chưa tạo được, Thomas ạ — tài khoản đã chạm giới hạn video trong 24 giờ "
             "qua nên lúc này không tạo thêm được, thử lại sau nhé.": Verdict.WAIT_QUOTA,
             "模型未生成媒体，仅返回文本: no": Verdict.REJECTED,
+            # an account Muse will not make videos for in this region (2026-12-01), in Chinese and Vietnamese
+            "模型未生成媒体，仅返回文本: 视频做不了，这个账号在你所在的国家/地区无法生成视频，是长期的限制，重试也没用。": Verdict.WAIT_QUOTA,
+            "模型未生成媒体，仅返回文本: Video này mình không tạo được rồi, vì tạo video không khả dụng với tài khoản "
+            "này ở khu vực của bạn.": Verdict.WAIT_QUOTA,
             "等待生成超时，未出现新的生成结果": Verdict.RETRY,
             "页面网关连接超时 (Connecting...)": Verdict.RETRY,
             "": Verdict.RETRY,

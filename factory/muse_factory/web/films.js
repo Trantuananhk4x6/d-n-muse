@@ -132,11 +132,58 @@ function faceSection(c) {
     pick);
 }
 
+// sheet_progress: "" (face analysis, start), "i/n" (i angles drawn), "i/n: note" (angle i drawn again),
+// anything else = a wait message from the Muse lane
+function angleProgress(c) {
+  const m = /^(\d+)\/(\d+)(?::\s*(.+))?$/.exec(c.sheet_progress || "");
+  if (!m) return { pct: null, text: c.sheet_progress || "Đang phân tích khuôn mặt trong ảnh" };
+  const [i, n, note] = [Number(m[1]), Number(m[2]), m[3]];
+  const done = note ? i - 1 : i;
+  const text = note ? `Góc ${i}/${n}: ${note}` : done >= n ? "Đang lưu các góc" : `Muse đang vẽ góc ${done + 1}/${n}`;
+  return { pct: Math.round((done / n) * 100), text };
+}
+
+function paintProgress(el, c) {
+  const p = angleProgress(c);
+  el.querySelector(".char-progress-text").textContent = p.text;
+  el.querySelector(".char-progress-pct").textContent = p.pct == null ? "" : `${p.pct}%`;
+  el.querySelector(".char-progress-track").classList.toggle("indeterminate", p.pct == null);
+  el.querySelector(".char-progress-track i").style.width = p.pct == null ? "" : `${Math.max(p.pct, 4)}%`;
+  if (p.pct == null) el.removeAttribute("aria-valuenow"); else el.setAttribute("aria-valuenow", String(p.pct));
+}
+
+function progressBar(c) {
+  const el = h("div", { class: "char-progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
+      "aria-label": `Tiến độ vẽ góc của ${c.name}`, "data-cid": c.id },
+    h("div", { class: "char-progress-head" }, h("span", { class: "char-progress-text" }), h("b", { class: "char-progress-pct" })),
+    h("div", { class: "char-progress-track" }, h("i")));
+  paintProgress(el, c);
+  return el;
+}
+
+function refThumb(c, img, removable) {
+  const score = likeness(img.score);
+  return h("li", { class: (img.angle ? "angle" : img.crop ? "crop" : "") + (img.drift ? " drift" : ""),
+                   title: img.drift ? "Góc này vẽ lệch mặt so với ảnh gốc nên không được dùng để giữ mặt" : null },
+    h("img", { src: img.url, alt: img.label, loading: "lazy" }),
+    h("span", { text: img.drift ? `${img.label} · lệch` : img.label }),
+    score ? h("em", { class: `match ${score[1]}`, title: `${score[0]} (điểm ${img.score})`, "aria-label": score[0],
+      text: score[2] }) : null,
+    img.drift && !c.busy ? h("button", { type: "button", class: "strip-redo", "aria-label": `Vẽ lại góc ${img.label}`,
+      onclick: () => charPost(c, "angles", { views: [img.view] }, `Muse đang vẽ lại góc ${img.label}`) }, "↻") : null,
+    removable ? h("button", { type: "button", class: "strip-x", "aria-label": `Xoá ảnh ${img.label}`,
+      onclick: () => confirm("Xoá ảnh này?") && charPost(c, "image-delete", { name: img.name }, "Đã xoá ảnh") }, "×") : null);
+}
+
+const openDetails = new Set();   // cards re-render on every change: keep "Loại, ngoại hình & giọng nói" open
+
 function characterCard(c) {
-  const state = c.busy ? `Đang vẽ các góc ${c.sheet_progress || ""}`.trim()
-    : c.sheet_status === "failed" ? "Chưa vẽ được góc, thử lại"
+  const images = c.images || [];
+  const angles = images.filter((i) => i.angle);
+  const sources = images.filter((i) => !i.angle);
+  const state = c.sheet_status === "failed" ? "Chưa vẽ được góc, thử lại"
     : c.angles_stale ? `Ảnh góc vẽ chưa đúng loại ${KIND_LABEL[c.kind]?.toLowerCase() || ""}, nên vẽ lại`.trim()
-    : (c.images || []).some((i) => i.angle) ? "Đã có ảnh nhiều góc" : "Mới có ảnh gốc";
+    : angles.length ? `Đã có ${angles.length} góc` : "Mới có ảnh gốc, chưa vẽ góc";
   const addInput = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
     onchange: async (e) => {
       let photos = [];
@@ -159,51 +206,54 @@ function characterCard(c) {
     KINDS.map(([v, t]) => h("option", { value: v, text: t, selected: (c.kind || "nguoi") === v })));
   const voiceDesc = h("input", { class: "char-voice-desc", "aria-label": "Mô tả giọng", value: c.voice_desc || "",
     placeholder: "Giọng nữ trầm, miền Bắc…", onchange: (e) => charPost(c, "save", { voice_desc: e.target.value }, "Đã lưu") });
-  const images = c.images || [];
-  // the head-and-shoulders crop shows the character alone; else the first photo
-  const cover = images.find((i) => i.crop && i.name.startsWith("vai-"))?.url || c.photo_urls?.[0] || c.sheet_url;
-  return h("article", { class: "char-card" },
+  // the front view Muse drew (when it still looks like the person), else the clean bust crop, else a photo
+  const front = angles.find((i) => i.view === "chinh-dien" && !i.drift);
+  const cover = front?.url || images.find((i) => i.crop && i.name.startsWith("vai-"))?.url || c.photo_urls?.[0] || c.sheet_url;
+  const details = h("details", { class: "char-more", open: openDetails.has(c.id),
+    ontoggle: (e) => e.target.open ? openDetails.add(c.id) : openDetails.delete(c.id) },
+    h("summary", {}, h("span", { text: "Loại, ngoại hình & giọng nói" }),
+      h("em", { class: c.voice_url ? "on" : "", text: c.voice_url ? "Giọng đã khoá" : "Chưa khoá giọng" })),
+    h("label", { class: "char-kind-row" }, h("span", { text: "Nhân vật là" }), kindSel),
+    desc,
+    h("section", { class: "voice", "aria-label": "Giọng nói" },
+      h("div", { class: "voice-head" }, svg(ICON.voice), h("strong", { text: c.voice_url ? "Giọng đã khoá" : "Chưa khoá giọng" }),
+        c.voice_from ? h("span", { text: c.voice_from }) : null),
+      c.voice_url ? h("audio", { src: c.voice_url, controls: true, preload: "none" }) : null,
+      voiceDesc,
+      h("div", { class: "char-actions" },
+        h("label", { class: "btn sm" }, voiceInput, c.voice_url ? "Đổi giọng mẫu" : "Tải giọng mẫu"),
+        c.voice_url ? h("button", { class: "btn sm ghost", type: "button", text: "Bỏ giọng",
+          onclick: () => charPost(c, "voice", { clear: true }, "Đã bỏ giọng mẫu") }) : null)));
+  return h("article", { class: "char-card" + (c.busy ? " busy" : "") },
     h("div", { class: "char-portrait" + (c.busy ? " learning" : "") },
       cover ? h("img", { src: cover, alt: `Chân dung ${c.name}`, loading: "lazy" }) : null,
-      h("span", { class: "char-name", text: c.name }),
-      c.kind && c.kind !== "nguoi" ? h("span", { class: `char-kind-badge k-${c.kind}`, text: KIND_LABEL[c.kind] }) : null),
+      c.kind && c.kind !== "nguoi" ? h("span", { class: `char-kind-badge k-${c.kind}`, text: KIND_LABEL[c.kind] }) : null,
+      h("div", { class: "char-caption" },
+        h("span", { class: "char-name", text: c.name }),
+        c.busy ? progressBar(c) : null)),
     h("div", { class: "char-body" },
-      h("ul", { class: "char-strip", "aria-label": "Ảnh tham chiếu" }, images.map((img) =>
-        h("li", { class: (img.angle ? "angle" : img.crop ? "crop" : "") + (img.drift ? " drift" : ""),
-                  title: img.drift ? "Góc này vẽ lệch mặt so với ảnh gốc nên không được dùng để giữ mặt" : null },
-          h("img", { src: img.url, alt: img.label, loading: "lazy" }),
-          h("span", { text: img.drift ? `${img.label} · lệch` : img.label }),
-          likeness(img.score) ? h("em", { class: `match ${likeness(img.score)[1]}`,
-            title: `${likeness(img.score)[0]} (điểm ${img.score})`, "aria-label": likeness(img.score)[0],
-            text: likeness(img.score)[2] }) : null,
-          img.drift && !c.busy ? h("button", { type: "button", class: "strip-redo", "aria-label": `Vẽ lại góc ${img.label}`,
-            onclick: () => charPost(c, "angles", { views: [img.view] }, `Muse đang vẽ lại góc ${img.label}`) }, "↻") : null,
-          images.length > 1 ? h("button", { type: "button", class: "strip-x", "aria-label": `Xoá ảnh ${img.label}`,
-            onclick: () => confirm("Xoá ảnh này?") && charPost(c, "image-delete", { name: img.name }, "Đã xoá ảnh") }, "×") : null))),
-      h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : c.angles_stale && !c.busy ? " warn"
-        : !c.busy && images.some((i) => i.angle) ? " ok" : ""),
+      c.busy ? null : h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : c.angles_stale ? " warn"
+        : angles.length ? " ok" : ""),
         text: c.sheet_status === "failed" && c.sheet_error ? `${state}: ${c.sheet_error}` : state }),
+      angles.length ? h("div", { class: "char-refs" },
+        h("h4", { text: "Các góc Muse vẽ" }),
+        h("ul", { class: "char-strip char-angles", "aria-label": "Các góc Muse vẽ" },
+          angles.map((img) => refThumb(c, img, images.length > 1)))) : null,
+      sources.length ? h("div", { class: "char-refs" },
+        h("h4", { text: "Ảnh gốc và mặt cắt riêng" }),
+        h("ul", { class: "char-strip char-sources", "aria-label": "Ảnh gốc và mặt cắt riêng" },
+          sources.map((img) => refThumb(c, img, images.length > 1)))) : null,
       h("div", { class: "char-actions" },
         h("button", { class: "btn sm primary", type: "button", disabled: c.busy,
-          text: c.sheet_status === "failed" ? "Thử lại" : images.some((i) => i.angle) ? "Vẽ lại các góc" : "Tạo nhiều góc",
-          onclick: () => charPost(c, "angles", {}, "Muse đang vẽ 8 góc; góc nào chưa giống sẽ tự vẽ lại") }),
+          text: c.sheet_status === "failed" ? "Thử lại" : angles.length ? "Vẽ lại các góc" : "Tạo nhiều góc",
+          onclick: () => charPost(c, "angles", {}, "Muse đang vẽ các góc; góc nào chưa giống sẽ tự vẽ lại") }),
         h("label", { class: "btn sm" }, addInput, "Thêm ảnh"),
         h("button", { class: "btn sm ghost", type: "button", text: "Phân tích lại mặt", disabled: c.busy,
           onclick: () => charPost(c, "analyze", {}, "Đã phân tích lại ảnh") })),
       faceSection(c),
-      h("label", { class: "char-kind-row" }, h("span", { text: "Nhân vật là" }), kindSel),
-      desc,
-      h("section", { class: "voice", "aria-label": "Giọng nói" },
-        h("div", { class: "voice-head" }, svg(ICON.voice), h("strong", { text: c.voice_url ? "Giọng đã khoá" : "Chưa khoá giọng" }),
-          c.voice_from ? h("span", { text: c.voice_from }) : null),
-        c.voice_url ? h("audio", { src: c.voice_url, controls: true, preload: "none" }) : null,
-        voiceDesc,
-        h("div", { class: "char-actions" },
-          h("label", { class: "btn sm" }, voiceInput, c.voice_url ? "Đổi giọng mẫu" : "Tải giọng mẫu"),
-          c.voice_url ? h("button", { class: "btn sm ghost", type: "button", text: "Bỏ giọng",
-            onclick: () => charPost(c, "voice", { clear: true }, "Đã bỏ giọng mẫu") }) : null)),
+      details,
       h("div", { class: "char-foot" },
-        h("button", { class: "btn sm ghost", type: "button", text: "Xoá nhân vật",
+        h("button", { class: "btn sm ghost char-delete", type: "button", text: "Xoá nhân vật",
           onclick: async () => { if (confirm(`Xoá nhân vật ${c.name}?`)) charPost(c, "delete", {}, "Đã xoá"); } }))));
 }
 
@@ -211,13 +261,21 @@ export async function refreshCharacters(force = false) {
   const list = await loadCharacters();
   const box = $("#characters");
   if (force) box.dataset.sig = "";
-  if (!force && document.activeElement?.closest?.("#characters")) return;   // typing: keep the card
-  renderOnce(box, JSON.stringify(list.map((c) => [c.id, c.sheet_status, c.sheet_progress, c.sheet_url,
-    (c.images || []).map((i) => i.name), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind,
-    c.angles_stale])), () => list.length
+  // typing in a field: keep the card as it is (a focused button must not freeze the progress bar)
+  if (!force && document.activeElement?.closest?.("#characters")
+      && document.activeElement.matches("textarea, select, input:not([type=file])")) return;
+  const fresh = renderOnce(box, JSON.stringify(list.map((c) => [c.id, c.sheet_status, c.busy, c.sheet_url,
+    (c.images || []).map((i) => [i.url, i.score]), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind,
+    c.angles_stale, c.face])), () => list.length
     ? list.map(characterCard)
     : [h("div", { class: "empty" }, h("strong", { text: "Chưa có nhân vật" }),
         "Thêm ảnh gương mặt, Muse vẽ thêm các góc và giữ đúng mặt trong mọi cảnh.")]);
+  if (!fresh) {   // progress moves every few seconds: update the bars, keep audio and open panels as they are
+    for (const c of list) {
+      const el = c.busy && box.querySelector(`.char-progress[data-cid="${c.id}"]`);
+      if (el) paintProgress(el, c);
+    }
+  }
 }
 
 function renderFaceSlots() {

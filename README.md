@@ -219,6 +219,14 @@ với nhân vật hoặc sản phẩm của mình, sau đó ghép lại.
 
 Chỉ dùng video mẫu bạn có quyền sử dụng: video của mình, video đã mua bản quyền, hoặc mẫu được phép dùng.
 
+## Nhạc nền bằng nhạc cụ thật
+- Mục **Nhạc & Giọng**: bấm "Tải bộ nhạc cụ thật" một lần (~160 MB tải về, giữ lại ~25 MB). Từ đó AI soạn nhạc
+  và chơi bằng tiếng thu âm thật: piano, dàn violin và cello, dây gảy (pizzicato), đàn hạc, chuông, **đàn tranh**,
+  trống, hi-hat, vỗ tay, shaker, tom, chũm chọe, timpani. Bản quyền CC0 (Versilian Studios VCSL và VSCO 2 CE):
+  dùng thương mại thoải mái, không cần ghi nguồn.
+- Phong cách mới: **Dân tộc Việt (đàn tranh)** và **Piano mộc, sâu lắng**; "Điện ảnh" có thêm đàn hạc và timpani,
+  "Vui tươi" dùng dây gảy và chuông. Chưa tải bộ nhạc cụ thì vẫn tạo được nhạc bằng tiếng tổng hợp như trước.
+
 ## Cài một lần
 
 1. **Bật Docker Desktop**, rồi chạy `start.bat`. Lần đầu build mất khoảng 5-10 phút. Script tự tạo `.env` với key ngẫu nhiên rồi mở Muse Studio.
