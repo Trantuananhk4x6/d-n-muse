@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .claude import ClaudeWriter
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
-from .errors import FactoryError, vi_reason
+from .errors import FactoryError, Verdict, classify, vi_reason
 from .characters import (ANGLES, add_photos, analyze_character, audio_count, cast_people, clear_voice, delete_image,
                          find_cast, image_count, lock_block, lock_mode, make_angles, new_character, set_voice,
                          voice_from_clip, voice_lock)
@@ -465,7 +465,8 @@ class Studio:
             store.close()
         batches.sort(key=lambda b: (not b["running"], -b["updated"], b["name"]))
         return {"server": server, "batches": batches, "titles": self.titles(),
-                "slots": {"used": self.slots.used, "limit": self.slots.limit}}
+                "slots": {"used": self.slots.used, "limit": self.slots.limit},
+                "account_alerts": self.account_alerts() if server.get("ok") else []}
 
     def batch(self, name: str) -> dict:
         store = Store(self.s.db_path)
@@ -1155,6 +1156,7 @@ class Studio:
                 "essential_ok": a.get("essential_ok", False),
                 "plan": _vi_plan(quota.get("plan")), "used": quota.get("weekly_used_pct"),
                 "reset": _vi_date(quota.get("weekly_reset")),
+                "health": account_health(a),
             })
         # every healthy account renders at once; shown so people can see the parallel speed-up
         speed = {"running": self.slots.used, "capacity": self.capacity(),
@@ -1169,6 +1171,37 @@ class Studio:
         if res.get("essential_missing"):
             raise FactoryError("Cookie thiếu hatch_sess. Đăng nhập muse.ai xong rồi lấy lại.")
         return {"added": res.get("count", 0)}
+
+    def delete_account(self, account_id: str) -> dict:
+        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", account_id):
+            raise FactoryError("Tài khoản không hợp lệ")
+        try:
+            self.client.delete_account(account_id)
+        except ApiError as exc:
+            if exc.status == 404:
+                raise FactoryError("Tài khoản này không còn nữa") from None
+            raise
+        self._capacity = (0.0, self._capacity[1])     # recount slots on the next tick
+        self._alerts = (0.0, [])
+        return {"deleted": account_id}
+
+    def account_alerts(self) -> list[dict]:
+        """Accounts that are broken or out of quota, for the banner (cached 30 s: polled often)."""
+        stamp, cached = getattr(self, "_alerts", (0.0, []))
+        if time.time() - stamp < 30:
+            return cached
+        try:
+            data = self.client.accounts()
+        except ApiError:
+            return cached
+        alerts = []
+        for a in data.get("accounts") or []:
+            health = account_health(a)
+            if health["state"] in ("broken", "limit"):
+                alerts.append({"id": a.get("id"), "label": a.get("label") or a.get("id"), "state": health["state"],
+                               "status": health["label"], "reason": health["reason"]})
+        self._alerts = (time.time(), alerts)
+        return alerts
 
     def test_account(self, account_id: str) -> dict:
         res = self.slow.test_account(account_id)
@@ -2215,6 +2248,56 @@ def _vi_date(text: str | None) -> str | None:
     return f"{int(m.group(2))}/{_MONTHS[m.group(1).lower()]}"
 
 
+ACCOUNT_SOON = 12 * 3600       # warn when the muse.ai login expires within this
+ACCOUNT_NOTE_FRESH = 6 * 3600  # a task error older than this is not worth a warning
+_NOTE_PREFIX = re.compile(r"^(任务异常|代理异常|助手超时|保活未确认[^:]*|测试未确认[^:]*)\s*[:：]\s*"
+                          r"(模型未生成媒体，仅返回文本\s*[:：]\s*)?")
+
+
+def _when(ts: float) -> str:
+    return time.strftime("%H:%M %d/%m", time.localtime(ts))
+
+
+def account_health(a: dict, now: float | None = None) -> dict:
+    """One muse2api account -> {"state": ok|warn|limit|broken|off, "label", "reason"} in Vietnamese.
+    muse2api overwrites `note` on every success, keep-alive or failure, so it is the latest word."""
+    now = now or time.time()
+    note = str(a.get("note") or "")
+    checked = float(a.get("checked_at") or 0)
+    expires = float(a.get("expires_at") or 0)
+    quota = a.get("quota") or {}
+
+    def out(state: str, reason: str) -> dict:
+        labels = {"ok": "Hoạt động", "warn": "Cần để ý", "limit": "Hết lượt", "broken": "Hỏng", "off": "Đang tắt"}
+        return {"state": state, "label": labels[state], "reason": reason}
+
+    if not a.get("enabled", True):
+        return out("off", "Đang tắt, Studio không dùng tài khoản này.")
+    if not a.get("essential_ok", True):
+        return out("broken", "Cookie thiếu hatch_sess. Đăng nhập muse.ai rồi nhập lại cookie.")
+    if expires and expires < now:
+        return out("broken", f"Phiên đăng nhập đã hết hạn lúc {_when(expires)}. Đăng nhập lại muse.ai rồi nhập lại cookie.")
+    detail = _NOTE_PREFIX.sub("", note).strip()
+    if a.get("ok") is False:
+        return out("broken", f"Không đăng nhập được: {vi_reason(detail) if detail else 'muse.ai từ chối phiên này'}. "
+                             "Đăng nhập lại muse.ai rồi nhập lại cookie.")
+    if detail and not note.startswith("会话") and classify(note) is Verdict.WAIT_QUOTA:
+        back = checked + 24 * 3600 if re.search(r"24\s*(giờ|h|hours?|小时)", note) and checked else 0
+        if not back or back > now:
+            return out("limit", "Hết lượt tạo video" + (f" trong 24 giờ, dùng lại khoảng {_when(back)}" if back else "")
+                       + ". Studio tự chạy tiếp khi có lượt.")
+    used = quota.get("weekly_used_pct")
+    if isinstance(used, (int, float)) and used >= 100:
+        return out("limit", f"Hết lượt tuần, làm mới ngày {_vi_date(quota.get('weekly_reset')) or 'đầu tuần sau'}.")
+    if expires and expires - now < ACCOUNT_SOON:
+        return out("warn", f"Phiên đăng nhập hết hạn lúc {_when(expires)}. Đăng nhập lại muse.ai và nhập lại cookie trước giờ đó.")
+    if detail and not note.startswith("会话") and checked and now - checked < ACCOUNT_NOTE_FRESH:
+        return out("warn", f"Lỗi gần nhất lúc {_when(checked)}: {vi_reason(detail)}")
+    if isinstance(used, (int, float)) and used >= 85:
+        return out("warn", f"Đã dùng {used:.0f}% lượt tuần, làm mới ngày {_vi_date(quota.get('weekly_reset')) or 'đầu tuần sau'}.")
+    return out("ok", "Hoạt động tốt.")
+
+
 def _vi_error(msg: str) -> str:
     if "401" in msg or "登出" in msg or "认证失败" in msg:
         return "Hết phiên đăng nhập. Đăng nhập lại muse.ai rồi thêm lại."
@@ -2442,6 +2525,9 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.claude.test())
                 if path == "/api/accounts":
                     return self._json(200, studio.add_account(self._body()))
+                m = re.match(r"^/api/accounts/([^/]+)/delete$", path)
+                if m:
+                    return self._json(200, studio.delete_account(m.group(1)))
                 m = re.match(r"^/api/accounts/([^/]+)/test$", path)
                 if m:
                     return self._json(200, studio.test_account(m.group(1)))

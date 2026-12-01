@@ -64,6 +64,8 @@ class ClassifyTest(unittest.TestCase):
             "任务异常: 模型未生成媒体，仅返回文本: Video này chưa làm được, Thomas ạ, tài khoản đã hết lượt "
             "tạo video trong 24 giờ qua nên mình không thể thử lại ngay được.": Verdict.WAIT_QUOTA,
             "模型未生成媒体，仅返回文本: You've reached your daily limit for videos.": Verdict.WAIT_QUOTA,
+            "任务异常: 模型未生成媒体，仅返回文本: Video chưa tạo được, Thomas ạ — tài khoản đã chạm giới hạn "
+            "video trong 24 giờ qua nên lúc này không tạo thêm được.": Verdict.WAIT_QUOTA,
             "模型未生成媒体，仅返回文本: Video chưa tạo được, Thomas ạ — tài khoản đã chạm giới hạn video trong 24 giờ "
             "qua nên lúc này không tạo thêm được, thử lại sau nhé.": Verdict.WAIT_QUOTA,
             "模型未生成媒体，仅返回文本: no": Verdict.REJECTED,

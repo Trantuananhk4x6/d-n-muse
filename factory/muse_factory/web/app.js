@@ -58,8 +58,14 @@ async function refreshOverview() {
   const health = $("#health");
   health.classList.toggle("ok", server.ok && server.accounts > 0);
   health.classList.toggle("bad", !server.ok || !server.accounts);
+  const alerts = state.overview.account_alerts || [];          // broken or out-of-quota accounts
+  const broken = alerts.filter((a) => a.state === "broken");
+  health.classList.toggle("warn", server.ok && alerts.length > 0 && !broken.length);
+  if (broken.length) health.classList.replace("ok", "bad");
   $(".health-text", health).textContent = !server.ok ? "Server chưa chạy"
-    : server.accounts ? `Sẵn sàng, ${server.accounts} tài khoản` : "Chưa có tài khoản";
+    : !server.accounts ? "Chưa có tài khoản"
+    : alerts.length ? `${server.accounts} tài khoản, ${broken.length ? `${broken.length} hỏng` : `${alerts.length} hết lượt`}`
+    : `Sẵn sàng, ${server.accounts} tài khoản`;
 
   const banner = $("#banner");
   if (!server.ok) {
@@ -68,6 +74,10 @@ async function refreshOverview() {
   } else if (!server.accounts && state.view !== "tai-khoan") {
     banner.replaceChildren(h("span", { text: "Chưa có tài khoản Muse nào." }),
       h("a", { class: "btn", href: "#tai-khoan", text: "Thêm tài khoản" }));
+    banner.hidden = false;
+  } else if (broken.length && state.view !== "tai-khoan") {
+    banner.replaceChildren(h("span", { text: `Tài khoản Muse hỏng: ${broken.map((a) => `${a.label} (${a.reason})`).join("; ")}` }),
+      h("a", { class: "btn", href: "#tai-khoan", text: "Xem tài khoản" }));
     banner.hidden = false;
   } else banner.hidden = true;
 }
@@ -469,14 +479,33 @@ async function refreshAccounts() {
     return;
   }
   if (!accounts.length) $("#add-account").open = true;
+  renderAccountAlert(accounts);
   renderOnce($("#accounts"), JSON.stringify(accounts), () => accounts.length ? accounts.map(accountCard)
     : [h("div", { class: "empty" }, h("strong", { text: "Chưa có tài khoản" }), "Làm theo 2 bước bên dưới để thêm.")]);
 }
 
+// summary above the cards: which accounts need the user, and what to do
+function renderAccountAlert(accounts) {
+  const box = $("#account-alert");
+  const bad = accounts.filter((a) => ["broken", "limit"].includes(a.health?.state));
+  box.hidden = !bad.length;
+  box.classList.toggle("broken", bad.some((a) => a.health.state === "broken"));
+  box.replaceChildren(...(bad.length ? [
+    h("strong", { text: `${bad.length}/${accounts.length} tài khoản đang không dựng được video` }),
+    h("ul", {}, bad.map((a) => h("li", {}, h("b", { text: `${a.label}: ` }), a.health.reason))),
+    h("span", { text: bad.some((a) => a.health.state === "broken")
+      ? "Tài khoản hỏng: đăng nhập lại muse.ai rồi nhập cookie mới ở dưới, hoặc bấm Xoá nếu không dùng nữa."
+      : "Studio vẫn chạy bằng các tài khoản còn lại và tự dùng lại tài khoản này khi có lượt." }),
+  ] : []));
+}
+
+const STATE_CLASS = { ok: "ok", warn: "warn", limit: "warn", broken: "bad", off: "" };
+
 function accountCard(a) {
-  const good = a.ok === true && a.essential_ok;
-  const bad = a.ok === false || !a.essential_ok;
-  const stateText = !a.enabled ? "Đang tắt" : good ? "Hoạt động" : bad ? "Cần đăng nhập lại" : "Chưa kiểm tra";
+  const health = a.health || { state: a.ok === false ? "broken" : "ok", label: a.ok === false ? "Hỏng" : "Hoạt động", reason: "" };
+  const good = health.state === "ok";
+  const bad = health.state === "broken";
+  const stateText = health.label;
   const expires = a.expires_at ? new Date(a.expires_at * 1000).toLocaleDateString("vi-VN") : null;
   const testBtn = h("button", { class: "btn", type: "button", text: "Kiểm tra", onclick: async () => {
     testBtn.disabled = true; testBtn.textContent = "Đang kiểm tra";
@@ -484,21 +513,39 @@ function accountCard(a) {
     catch (e) { toast(e.message, true); }
     $("#accounts").dataset.sig = ""; refreshAccounts();
   } });
-  const card = h("article", { class: "account" },
+  let armed = null;                                    // two clicks to delete: no accidental loss
+  const delBtn = h("button", { class: "btn ghost sm danger", type: "button", text: "Xoá", onclick: async () => {
+    if (!armed) {
+      delBtn.textContent = "Bấm lần nữa để xoá";
+      armed = setTimeout(() => { armed = null; delBtn.textContent = "Xoá"; }, 4000);
+      return;
+    }
+    clearTimeout(armed);
+    delBtn.disabled = true; delBtn.textContent = "Đang xoá";
+    try {
+      await api(`/api/accounts/${encodeURIComponent(a.id)}/delete`, {});
+      toast(`Đã xoá tài khoản ${a.label}`);
+      refreshOverview();
+    } catch (e) { toast(e.message, true); }
+    $("#accounts").dataset.sig = ""; refreshAccounts();
+  } });
+  const card = h("article", { class: `account state-${health.state}` },
     h("div", { class: "account-head" },
       h("span", { class: "avatar", text: (a.label || "M").trim().charAt(0).toUpperCase() }),
       h("div", { style: "min-width:0" },
         h("div", { class: "account-name", text: a.label }),
-        h("div", { class: "account-state" + (good ? " ok" : bad ? " bad" : "") },
+        h("div", { class: "account-state " + (STATE_CLASS[health.state] || "") },
           h("span", { class: "dot" }), stateText)),
-      testBtn));
+      testBtn),
+    !good && health.reason ? h("p", { class: "account-reason", text: health.reason }) : null);
   if (a.used !== null && a.used !== undefined) {
     card.append(h("div", { class: "quota" },
       h("div", { class: "quota-row" }, h("span", { text: a.plan || "Lượt tuần" }), h("span", { text: `Đã dùng ${a.used}%` })),
       h("div", { class: "bar" }, h("span", { style: `width:${Math.min(100, a.used)}%` })),
       a.reset ? h("span", { text: `Làm mới ${a.reset}` }) : null));
   }
-  if (expires) card.append(h("div", { class: "quota" }, h("span", { text: `Phiên đăng nhập đến ${expires}` })));
+  card.append(h("div", { class: "account-foot" },
+    h("span", { text: expires ? `Phiên đăng nhập đến ${expires}` : "" }), delBtn));
   return card;
 }
 

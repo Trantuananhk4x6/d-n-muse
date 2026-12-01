@@ -21,6 +21,7 @@ _RULES: list[tuple[Verdict, re.Pattern[str]]] = [
     # Muse also says it in words (Vietnamese/English text instead of a video): before REJECTED,
     # or a daily-limit answer is "softened" and retried, burning attempts
     (Verdict.WAIT_QUOTA, re.compile(r"额度|quota|rate.?limit|HTTP 429|hết lượt|giới hạn video|daily limit|"
+                                    r"(?:chạm|đạt|vượt|hết)\s+(?:giới hạn|hạn mức)|"
                                     r"reached (?:your|the|a) (?:daily |video )?limit", re.I)),
     (Verdict.REJECTED, re.compile(
         r"模型未生成媒体|仅返回文本|refus|格式无效|编码无效|不受支持|超过 \d+ ?MiB|"

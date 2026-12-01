@@ -415,3 +415,22 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .link-btn { border: 0; background: none; padding: 0; margin-left: 6px; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
 .link-btn[hidden] { display: none; }
 @media (max-width: 720px) { .controls .polish-btn { margin-left: 0; } }
+
+/* ---------- account health + delete ---------- */
+.account-state.warn .dot { background: var(--accent); }
+.account.state-broken { box-shadow: 0 0 0 1px var(--red); }
+.account.state-limit, .account.state-warn { box-shadow: 0 0 0 1px #F5B83D66; }
+.account-reason { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2); }
+.account.state-broken .account-reason { color: var(--ink); }
+.account-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--ink-2);
+                margin-top: auto; }
+.btn.danger { color: var(--red); }
+.btn.danger:hover { background: #E5484D1F; color: var(--red); }
+.account-alert { display: grid; gap: 6px; margin-bottom: 16px; padding: 14px 18px; border-radius: var(--r-panel);
+                 background: #F5B83D14; box-shadow: 0 0 0 1px #F5B83D55; font-size: 14px; color: var(--ink-2); }
+.account-alert.broken { background: #E5484D14; box-shadow: 0 0 0 1px var(--red); }
+.account-alert[hidden] { display: none; }
+.account-alert strong { color: var(--ink); }
+.account-alert ul { margin: 0; padding-left: 18px; }
+.account-alert b { color: var(--ink); font-weight: 600; }
+.health.warn .dot { background: var(--accent); }
