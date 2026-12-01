@@ -64,10 +64,12 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Never charge an attempt for quota waits, server-down or lost tasks; never re-render a `done` job
   unless its `spec_hash` changed. Add a test in `test_runner.py` for any new state transition.
 - New upstream error text → add pattern to `errors.py` + a case in `test_jobs.ClassifyTest`.
+- UI changes: follow the `studio-check` skill (sandboxed Studio preview, never the real muse2api port).
 - Run tests before saying done: `PYTHONPATH="factory;factory/tests" python -m unittest discover -s factory/tests`
 
 ## Token budget
-- Use CodeGraph (`codegraph_explore`) first; this repo is indexed. Don't Read whole upstream files
+- Use CodeGraph (`codegraph_explore` MCP tool, or `codegraph explore "<query>"` in the shell) first; this repo is
+  indexed (`.codegraph/`, auto-syncs; run `codegraph init --yes` once in a new worktree). Don't Read whole upstream files
   (`backend/muse2api/app.py` is 3k lines, `engine.py` 2k) — grep the function you need.
 - Never read `output/`, `backend/data/`, `*.mp4`, `factory.db`, `run.log` in full; use `mf status <batch>`
   or `tail` the log.

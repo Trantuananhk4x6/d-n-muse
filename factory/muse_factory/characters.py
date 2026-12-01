@@ -147,7 +147,7 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
             ordered = [angles[k] for k, *_ in ANGLES if k in angles]
             lib.update_character(cid, angles=ordered, sheet=angles.get("chinh-dien", ordered[0])["file"],
                                  sheet_progress=f"{i}/{len(wanted)}")
-        return lib.update_character(cid, sheet_status="done", sheet_progress="")
+        return lib.update_character(cid, sheet_status="done", sheet_progress="", angles_kind=kind)
     except (ApiError, FactoryError, OSError, ValueError) as exc:
         lib.update_character(cid, sheet_status="failed", sheet_error=str(exc)[:300], sheet_progress="")
         raise FactoryError(f"Chưa tạo được ảnh nhiều góc: {exc}") from None

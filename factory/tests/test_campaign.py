@@ -85,6 +85,19 @@ class CampaignTest(unittest.TestCase):
         with self.assertRaises(FactoryError):
             camp.clean_brief({}, self.s, self.lib)
 
+    def test_animal_character_ref_is_not_locked_as_a_person(self) -> None:
+        cat = upload(self.s, "meo.png")
+        c = camp.new_campaign(self.s, self.brief(refs=[
+            {"role": "character", "source": "media", "id": cat, "name": "Bông", "subject": "con-vat"},
+            {"role": "character", "source": "media", "id": cat, "name": "Mèo Mun"},
+            {"role": "character", "source": "media", "id": cat, "name": "Lan"}]))
+        self.assertEqual([r.get("subject") for r in c["refs"]], ["con-vat", None, None])
+        self.assertEqual([camp.ref_kind(self.lib, r) for r in c["refs"]], ["con-vat", "con-vat", "nguoi"])
+        prompt, _files = camp.shot_prompt(self.s, self.lib, c, {"prompt": "NV1 nằm cạnh NV3", "refs": ["NV1", "NV3"]})
+        self.assertIn("Bông là con vật (không phải người)", prompt)
+        self.assertIn("Lan giữ đúng gương mặt", prompt)
+        self.assertIn("animal character, NOT a person", camp.plan_request(c, []))
+
     def test_plan_is_parsed_and_tags_become_ordered_tokens(self) -> None:
         c = camp.new_campaign(self.s, self.brief(text="title"))
         answer = "```json\n" + json.dumps({"shots": [

@@ -198,6 +198,8 @@ def clean_brief(body: dict, s: Settings, lib: Library) -> dict:
         if source == "char" and not note:
             note = str(char.get("description") or "")[:300]
         refs.append({"tag": tag, "role": role, "source": source, "id": rid, "name": name, "note": note})
+        if role == "character" and kinds.normalize(r.get("subject")):
+            refs[-1]["subject"] = kinds.normalize(r.get("subject"))   # user said: person / animal / object
     if len({r["tag"] for r in refs}) != len(refs):
         raise FactoryError("Hai tham chiếu trùng mã")
     if len(refs) > 20:
@@ -241,6 +243,8 @@ def ref_files(s: Settings, lib: Library, ref: dict) -> list[str]:
 def ref_kind(lib: Library | None, ref: dict) -> str:
     """Person, animal or object for a character (NV) reference: the library character's kind,
     else guessed from the name and notes the user gave the upload ("Mèo Mun", "con mèo")."""
+    if kinds.normalize(ref.get("subject")):
+        return kinds.normalize(ref.get("subject"))
     if lib is not None and ref.get("source") == "char":
         try:
             return kinds.of(lib.character(ref["id"]))

@@ -899,7 +899,10 @@ class Studio:
         folder = self.lib.char_dir(c["id"])
         labels = {k: label for k, label, _ in ANGLES}
         url = lambda n: self._media_url(folder / n) if n else None  # noqa: E731
-        return {**c, "kind": kinds.of(c), "photo_urls": [url(n) for n in c.get("photos") or []],
+        kind = kinds.of(c)
+        # angles drawn before the kind existed (or for another kind) used the wrong prompt
+        stale = bool(c.get("angles")) and (c.get("angles_kind") or kinds.HUMAN) != kind
+        return {**c, "kind": kind, "angles_stale": stale, "photo_urls": [url(n) for n in c.get("photos") or []],
                 "images": [{"name": a["file"], "label": labels.get(a["view"], a["view"]), "url": url(a["file"]),
                             "angle": True} for a in c.get("angles") or []]
                 + [{"name": n, "label": "Ảnh gốc", "url": url(n), "angle": False} for n in c.get("photos") or []],
@@ -1750,6 +1753,10 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.test_account(m.group(1)))
                 if path == "/api/characters":
                     return self._json(200, studio.add_character(self._body()))
+                if path == "/api/kind-guess":   # live hint in the new-character form
+                    body = self._body()
+                    kind = kinds.guess(str(body.get("name") or ""), str(body.get("description") or ""))
+                    return self._json(200, {"kind": kind, "label": kinds.LABELS[kind]})
                 m = re.match(r"^/api/characters/([0-9a-z]+)/([a-z-]+)$", path)
                 if m:
                     return self._json(200, studio.character_action(m.group(1), m.group(2), self._body()))

@@ -109,10 +109,12 @@ function face(c, size = "") {
 const charPost = async (c, verb, body, msg) => { const r = await post(`/api/characters/${c.id}/${verb}`, body, msg); refreshCharacters(true); return r; };
 
 const KINDS = [["nguoi", "Người"], ["con-vat", "Con vật"], ["do-vat", "Đồ vật"]];
+const KIND_LABEL = Object.fromEntries(KINDS);
 
 function characterCard(c) {
   const state = c.busy ? `Đang vẽ các góc ${c.sheet_progress || ""}`.trim()
     : c.sheet_status === "failed" ? "Chưa vẽ được góc, thử lại"
+    : c.angles_stale ? `Ảnh góc vẽ chưa đúng loại ${KIND_LABEL[c.kind]?.toLowerCase() || ""}, nên vẽ lại`.trim()
     : (c.images || []).some((i) => i.angle) ? "Đã có ảnh nhiều góc" : "Mới có ảnh gốc";
   const addInput = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
     onchange: async (e) => {
@@ -140,7 +142,8 @@ function characterCard(c) {
   return h("article", { class: "char-card" },
     h("div", { class: "char-portrait" + (c.busy ? " learning" : "") },
       (c.photo_urls?.[0] || c.sheet_url) ? h("img", { src: c.photo_urls?.[0] || c.sheet_url, alt: `Chân dung ${c.name}`, loading: "lazy" }) : null,
-      h("span", { class: "char-name", text: c.name })),
+      h("span", { class: "char-name", text: c.name }),
+      c.kind && c.kind !== "nguoi" ? h("span", { class: `char-kind-badge k-${c.kind}`, text: KIND_LABEL[c.kind] }) : null),
     h("div", { class: "char-body" },
       h("ul", { class: "char-strip", "aria-label": "Ảnh tham chiếu" }, images.map((img) =>
         h("li", { class: img.angle ? "angle" : "" },
@@ -148,7 +151,8 @@ function characterCard(c) {
           h("span", { text: img.label }),
           images.length > 1 ? h("button", { type: "button", class: "strip-x", "aria-label": `Xoá ảnh ${img.label}`,
             onclick: () => confirm("Xoá ảnh này?") && charPost(c, "image-delete", { name: img.name }, "Đã xoá ảnh") }, "×") : null))),
-      h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : !c.busy && images.some((i) => i.angle) ? " ok" : ""),
+      h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : c.angles_stale && !c.busy ? " warn"
+        : !c.busy && images.some((i) => i.angle) ? " ok" : ""),
         text: c.sheet_status === "failed" && c.sheet_error ? `${state}: ${c.sheet_error}` : state }),
       h("div", { class: "char-actions" },
         h("button", { class: "btn sm primary", type: "button", disabled: c.busy,
@@ -177,7 +181,8 @@ export async function refreshCharacters(force = false) {
   if (force) box.dataset.sig = "";
   if (!force && document.activeElement?.closest?.("#characters")) return;   // typing: keep the card
   renderOnce(box, JSON.stringify(list.map((c) => [c.id, c.sheet_status, c.sheet_progress, c.sheet_url,
-    (c.images || []).map((i) => i.name), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind])), () => list.length
+    (c.images || []).map((i) => i.name), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind,
+    c.angles_stale])), () => list.length
     ? list.map(characterCard)
     : [h("div", { class: "empty" }, h("strong", { text: "Chưa có nhân vật" }),
         "Thêm ảnh gương mặt, Muse vẽ thêm các góc và giữ đúng mặt trong mọi cảnh.")]);
@@ -190,7 +195,24 @@ function renderFaceSlots() {
       onclick: (e) => { e.preventDefault(); faces.splice(i, 1); renderFaceSlots(); } }))));
 }
 
-$("#new-char-btn").addEventListener("click", () => { faces = []; renderFaceSlots(); $("#char-form").reset(); $("#char-dialog").showModal(); });
+$("#new-char-btn").addEventListener("click", () => {
+  faces = []; renderFaceSlots(); $("#char-form").reset(); kindHint(); $("#char-dialog").showModal();
+});
+// "Tự nhận": show what the server will decide while the user types, so a cat is never silently a person
+let hintTimer = 0;
+async function kindHint() {
+  const form = $("#char-form"), out = $("#char-kind-hint");
+  if (form.elements.kind.value) { out.textContent = ""; return; }
+  const name = form.elements.name.value.trim(), description = form.elements.description.value.trim();
+  if (!name && !description) { out.textContent = ""; return; }
+  try {
+    const r = await api("/api/kind-guess", { name, description });
+    out.textContent = `Sẽ nhận là: ${r.label}. Sai thì chọn lại ở trên.`;
+  } catch { out.textContent = ""; }
+}
+for (const field of ["name", "description", "kind"]) {
+  $("#char-form").elements[field].addEventListener("input", () => { clearTimeout(hintTimer); hintTimer = setTimeout(kindHint, 300); });
+}
 async function addFaces(files) {
   if (faces.length >= 8) { toast("Tối đa 8 ảnh gương mặt", true); return; }
   for (const f of [...files].slice(0, 8 - faces.length)) {
