@@ -370,6 +370,9 @@ function renderEstimate() {
   el.classList.toggle("warn", warn.length > 0);
 }
 $("#film-form").addEventListener("input", (e) => { if (e.target.type === "number" || e.target.name === "chain") renderEstimate(); });
+$("#film-form").addEventListener("change", (e) => {   // the tail option only matters with chaining
+  if (e.target.name === "chain") $("#film-form").elements.chain_tail.disabled = !e.target.checked;
+});
 
 function renderProducts() {
   $("#product-strip").replaceChildren(...productImgs.map((src, i) => h("span", { class: "product-slot" },
@@ -426,7 +429,7 @@ $("#film-form").addEventListener("submit", async (e) => {
     aspect: form.aspect, sample_folder: form.sample, split: form.split,
     minutes: form.mode === "idea" && form.split !== "custom" ? wantedMinutes() : null,
     episodes: Number(fd.get("episodes")), scenes: Number(fd.get("scenes")), script_text: script || undefined,
-    cast: [...form.cast], chain: fd.get("chain") === "on",
+    cast: [...form.cast], chain: fd.get("chain") === "on", chain_tail: fd.get("chain_tail") === "on",
     follow_samples: Boolean(form.sample) && fd.get("follow_samples") === "on", auto_render: fd.get("auto_render") === "on" },
     script ? "Muse đang chia cảnh kịch bản của bạn" : "Muse đang lập dàn ý và viết từng tập");
   btn.disabled = false;
@@ -441,7 +444,7 @@ async function submitAd(fd, btn) {
   const title = String(fd.get("title") || "").trim() || `Quảng cáo ${product}`;
   const res = await post("/api/films", {
     kind: "ad", title, aspect: form.aspect, style: form.style === "dien-anh" ? "quang-cao" : form.style,
-    cast: [...form.cast], chain: fd.get("chain") === "on", sample_folder: form.sample, product_images: productImgs,
+    cast: [...form.cast], chain: fd.get("chain") === "on", chain_tail: fd.get("chain_tail") === "on", sample_folder: form.sample, product_images: productImgs,
     follow_samples: Boolean(form.sample) && fd.get("follow_samples") === "on", auto_render: fd.get("auto_render") === "on",
     ad: { product, brand: fd.get("ad_brand"), audience: fd.get("ad_audience"), insight: fd.get("ad_insight"),
           benefits: fd.get("ad_benefits"), offer: fd.get("ad_offer"), cta: fd.get("ad_cta"),

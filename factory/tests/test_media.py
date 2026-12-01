@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from muse_factory.media import (CTA_HOLD, MAX_EASE, MAX_TRIM_SHARE, MIN_KEEP, ClipStats, assemble, clip_stats, color_offsets, concat_files,
+from muse_factory.media import (CTA_HOLD, MAX_EASE, MAX_TRIM_SHARE, MIN_KEEP, TAIL_SECONDS, ClipStats, match_head, tail_clip, assemble, clip_stats, color_offsets, concat_files,
                                 ease_bounds, finish_video, freeze_bounds, join_clips, normalize_clip, probe,
                                 trim_bounds, write_srt)
 
@@ -109,6 +109,26 @@ class MediaTest(unittest.TestCase):
         path = self.root / "clips" / f"{name}.mp4"
         make_clip(path, size, seconds, audio, hold)
         return path
+
+    def test_tail_clip_is_the_last_seconds_without_sound_or_freeze(self) -> None:
+        src = self.clip("a", seconds=6, hold=0.6)        # Muse-like frozen ending
+        out = tail_clip(src, self.root / "frames" / "a.tail.mp4")
+        info = probe(out)
+        self.assertFalse(info.has_audio)
+        self.assertAlmostEqual(info.seconds, TAIL_SECONDS, delta=0.15)
+        self.assertLessEqual(info.width, 720)
+
+    def test_match_head_skips_a_replayed_beat(self) -> None:
+        # the next clip replays the last 0.5 s of the previous one before moving on
+        long = self.clip("long", seconds=8, audio=False, size="320x568")
+        prev, nxt = self.root / "clips" / "prev.mp4", self.root / "clips" / "next.mp4"
+        for dest, start, length in ((prev, 0, 4), (nxt, 3.5, 4)):
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", str(start), "-t", str(length), "-i", str(long),
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(dest)], check=True, capture_output=True)
+        skip = match_head(prev, probe(prev).seconds, nxt, 24)
+        self.assertAlmostEqual(skip, 0.5 - 1 / 24, delta=0.1)
+        # a clip that already starts right after the last frame is left alone
+        self.assertEqual(match_head(prev, probe(prev).seconds, self.clip("other", seconds=3, audio=False), 24), 0.0)
 
     def test_cut_join_mixed_sizes_and_missing_audio(self) -> None:
         a, b = self.clip("a"), self.clip("b", audio=False, size="704x1248")

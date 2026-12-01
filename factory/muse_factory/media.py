@@ -38,6 +38,9 @@ EASE_RATIO = 0.35       # frames moving slower than this share of the clip's typ
 MAX_EASE = 0.75         # trim at most this much of a speed ramp from either end
 MIN_MOTION = 0.8        # clips calmer than this (mean luma change per frame) are left alone
 COLOR_STRENGTH = 0.7    # how far a clip is pulled toward its location's look
+TAIL_SECONDS = 2.5      # tail of the previous scene sent as a motion reference with a chained scene
+MATCH_WINDOW = 1.0      # how far into a chained clip to look for the frame matching the previous one
+MATCH_GAIN = 0.7        # skip ahead only when that frame is clearly closer than the opening frame
 JOIN_SECONDS = {"seamless": 0.25, "cut": 0.6, "scene": 1.0}   # calm blends: never a flash cut
 MIN_KEEP = 3.0          # every shot stays on screen at least this long after trims...
 MAX_TRIM_SHARE = 0.2    # ...and trims never remove more than this share of it
@@ -342,13 +345,19 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
     stats = [clip_stats(c, cache) for c in clips] if (trim and smart) or groups else []
     colors = color_offsets(stats, groups) if groups and len(groups) == len(clips) else [None] * len(clips)
     parts = []
+    prev_tail = 0.0
     for i, c in enumerate(clips):
         if trim and smart:
             # a slow ending is only trimmed when the next shot continues it; before a cut the
             # shot keeps its last beat (final words, a look) so nothing ends mid-action
             head, tail = trim_bounds(stats[i], ease_tail=i + 1 < len(clips) and joins[i] == "seamless")
             if i and joins[i - 1] == "seamless":  # its first frame repeats the previous clip's last one
-                head = max(head, round(1 / (stats[i].fps or fps), 3))
+                frame = round(1 / (stats[i].fps or fps), 3)
+                # start where the motion really continues: skip a replayed beat of the previous clip
+                match = match_head(clips[i - 1], stats[i - 1].seconds - prev_tail, c, stats[i].fps or fps)
+                room = max(0.0, stats[i].seconds - tail - MIN_KEEP)
+                head = round(min(max(head, frame, match), max(room, frame)), 3)
+            prev_tail = tail
             bounds: tuple[float, float] | None = (head, tail)
         else:
             bounds = None
@@ -492,6 +501,56 @@ def extract_audio(video: Path, dest: Path, start: float = 0.0, seconds: float | 
     _ffmpeg([*args, "-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-q:a", "3", str(dest)],
             120, "tách giọng")
     return dest
+
+
+def tail_clip(video: Path, dest: Path, seconds: float = TAIL_SECONDS) -> Path:
+    """The last `seconds` of a clip (frozen ending dropped, no sound, at most 720 px wide), sent
+    with the next chained scene so Muse sees how people and camera were moving, not one still."""
+    info = probe(video)
+    _, frozen = freeze_bounds(video, info.seconds)
+    end = max(0.5, info.seconds - frozen)
+    start = max(0.0, end - seconds)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.stem + ".tmp.mp4")
+    try:
+        _ffmpeg(["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(video), "-an",
+                 "-vf", "scale='min(720,iw)':-2,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+                 "-crf", "20", "-movflags", "+faststart", str(tmp)], 120, "cắt đuôi cảnh trước")
+    except FactoryError:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.replace(dest)
+    return dest
+
+
+def _gray_frames(path: Path, start: float, seconds: float, fps: float) -> list[bytes]:
+    """Tiny 32x32 grey thumbnails of the frames in [start, start + seconds)."""
+    proc = subprocess.run([require("ffmpeg"), "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}",
+                           "-t", f"{seconds:.3f}", "-i", str(path), "-an", "-vf",
+                           f"fps={fps},scale=32:32,format=gray", "-f", "rawvideo", "-"],
+                          capture_output=True, timeout=120)
+    if proc.returncode != 0:
+        return []
+    raw = proc.stdout
+    return [raw[i:i + 1024] for i in range(0, len(raw) - 1023, 1024)]
+
+
+def match_head(prev: Path, prev_end: float, nxt: Path, fps: float, window: float = MATCH_WINDOW) -> float:
+    """Seconds to skip at the start of a chained clip so it opens on the frame closest to the
+    previous clip's last kept frame. Muse sometimes replays the last beat of the scene it
+    continues (or eases in from a pose just before it); cutting there removes the stutter.
+    0 when the opening frame is already the best match or nothing clearly matches better."""
+    fps = fps or 24.0
+    last = _gray_frames(prev, prev_end - 1.5 / fps, 1.5 / fps, fps)
+    heads = _gray_frames(nxt, 0.0, window, fps)
+    if not last or len(heads) < 2:
+        return 0.0
+    ref = last[-1]
+    diffs = [sum(abs(a - b) for a, b in zip(ref, f)) / len(f) for f in heads]
+    best = min(range(len(diffs)), key=diffs.__getitem__)
+    if best == 0 or diffs[best] > diffs[0] * MATCH_GAIN:
+        return 0.0
+    return round(best / fps, 3)
 
 
 def last_frame(video: Path, dest: Path) -> Path:

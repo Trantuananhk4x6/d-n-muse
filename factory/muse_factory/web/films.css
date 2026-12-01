@@ -22,6 +22,8 @@
 .field.small { width: 120px; }
 .check { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; color: var(--ink-2); cursor: pointer; }
 .check input { width: 18px; height: 18px; margin-top: 2px; accent-color: var(--accent); flex: none; }
+.check.sub-check { margin-left: 28px; font-size: 13px; }
+.check:has(input:disabled) { opacity: .5; cursor: default; }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; padding-top: 18px;
                 border-top: 1px solid var(--line); }
 select.speaker {

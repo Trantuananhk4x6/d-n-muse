@@ -14,6 +14,7 @@ from muse_factory import films
 from muse_factory.characters import new_character, set_voice
 from muse_factory.client import MuseClient
 from muse_factory.config import Settings
+from muse_factory.errors import FactoryError
 from muse_factory.films import (Library, add_take, cast_map, chain_flags, join_plan, new_film, pick_take,
                                 produce_episode, scene_specs,
                                 shot_prompt)
@@ -95,6 +96,26 @@ class FilmTest(unittest.TestCase):
         kept = continuity_prompt(second.prompt, has_frame=True)
         self.assertNotIn("⟦", kept)
         self.assertIn("chủ thể trong [图2]", kept)
+
+    def test_chained_scene_asks_for_the_previous_tail_clip(self) -> None:
+        film = self.film(chain=True)
+        self.assertTrue(film["chain_tail"])                        # on by default for new chained films
+        _first, second = scene_specs(self.lib, film)
+        self.assertIn("⟪[视频1] là 2.5 giây cuối của cảnh trước", second.prompt)
+        with_tail = continuity_prompt(second.prompt, has_frame=True, has_tail=True)
+        self.assertIn("[视频1] là 2.5 giây cuối", with_tail)
+        self.assertNotIn("⟪", with_tail)
+        self.assertNotIn("giây cuối", continuity_prompt(second.prompt, has_frame=True))
+        self.assertNotIn("giây cuối", continuity_prompt(second.prompt, has_frame=False))
+        # a style clip already holds [视频1], so the tail is [视频2] (appended after it by the runner)
+        prompt, refs = shot_prompt(self.lib, film, self.scene(film, 1), cast_map(self.lib, film), keyframe=None,
+                                   chain=True, style_clip="mau.mp4")
+        self.assertIn("⟪[视频2] là", prompt)
+        self.assertEqual(refs[-1], "mau.mp4")
+        # films made before this option (or with it off) keep their prompts, so finished scenes stay done
+        old = self.lib.update_film(film["id"], chain_tail=False)
+        self.assertNotIn("⟪", scene_specs(self.lib, old)[1].prompt)
+        self.assertFalse(new_film(self.lib, {"title": "x", "cast": [], "chain": False})["chain_tail"])
 
     def long_take(self, people: bool, places: list[str]) -> dict:
         film = new_film(self.lib, {"title": "Một cú máy", "cast": [self.lan["id"]], "chain": True,
@@ -466,6 +487,44 @@ class ChainRunnerTest(unittest.TestCase):
             store.close()
         self.assertEqual([c["prompt"] for c in created], ["cảnh 1", "[图1] nối tiếp. cảnh 2"])
         self.assertTrue(created[1]["images"][0].startswith("data:image/jpeg;base64,"))
+
+    def run_chain(self, prompt: str, tail_fails: bool = False) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s = Settings(api_key="k", poll_interval=5, output_dir=root / "o", db_path=root / "o" / "f.db")
+            store = Store(s.db_path)
+            store.sync("b", [JobSpec("a", "cảnh 1", "9:16", 10),
+                             JobSpec("b", prompt, "9:16", 10, after="a", chain=True)])
+            clock = FakeTime()
+
+            def fake_file(data: bytes):
+                def make(_video: Path, dest: Path) -> Path:
+                    if tail_fails and data == b"mp4":
+                        raise FactoryError("ffmpeg hỏng")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+                    return dest
+                return make
+            with FakeMuse() as fake, mock.patch("muse_factory.runner.last_frame", fake_file(b"\xff\xd8jpeg")), \
+                    mock.patch("muse_factory.runner.tail_clip", fake_file(b"mp4")):
+                Runner(replace(s, server=fake.url, max_inflight=4), MuseClient(fake.url, "k"), store, "b",
+                       refs_dir=root, log=lambda _m: None, verify=ok_video,
+                       clock=clock.clock, sleep=clock.sleep).run()
+                created = fake.created
+            store.close()
+        return created
+
+    def test_chained_scene_also_gets_the_previous_tail_clip(self) -> None:
+        prompt = "⟦[图1] nối tiếp. ⟪[视频1] là đuôi cảnh trước.⟫⟧ cảnh 2"
+        created = self.run_chain(prompt)
+        self.assertEqual(created[1]["prompt"], "[图1] nối tiếp. [视频1] là đuôi cảnh trước. cảnh 2")
+        images = created[1]["images"]
+        self.assertTrue(images[0].startswith("data:image/jpeg;base64,"))    # last frame first
+        self.assertTrue(images[-1].startswith("data:video/mp4;base64,"))     # tail clip = last video
+        # no tail clip (ffmpeg failed): the sentence about it goes, the frame stays
+        created = self.run_chain(prompt, tail_fails=True)
+        self.assertEqual(created[1]["prompt"], "[图1] nối tiếp. cảnh 2")
+        self.assertEqual(len(created[1]["images"]), 1)
 
 
 if __name__ == "__main__":

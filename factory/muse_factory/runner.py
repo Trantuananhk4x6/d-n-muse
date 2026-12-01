@@ -15,7 +15,7 @@ from .client import ApiError, MuseClient, reference_for_api
 from .config import Settings
 from .errors import FactoryError, Verdict, classify
 from .heal import is_refusal, soften
-from .media import VideoInfo, join_clips, last_frame, probe
+from .media import VideoInfo, join_clips, last_frame, probe, tail_clip
 from .store import DONE, PENDING, RUNNING, JobRow, Store
 
 Log = Callable[[str], None]
@@ -32,11 +32,15 @@ class Outcome:
 
 _CONTINUITY = re.compile(r"⟦(.*?)⟧", re.S)
 _REF_TOKEN = re.compile(r"\[图(\d+)\]")
+_TAIL = re.compile(r"(\s*)⟪(.*?)⟫", re.S)
 
 
-def continuity_prompt(prompt: str, has_frame: bool) -> str:
+def continuity_prompt(prompt: str, has_frame: bool, has_tail: bool = False) -> str:
     """Film prompts mark the 'continue from [图1]' sentence with ⟦ ⟧. Without a frame
-    (previous scene failed) drop it and shift the image tokens down by one."""
+    (previous scene failed) drop it and shift the image tokens down by one. The sentence about
+    the previous scene's tail clip sits in ⟪ ⟫ and goes when that clip is not attached."""
+    if "⟪" in prompt:
+        prompt = _TAIL.sub(lambda m: m.group(1) + m.group(2) if has_tail else "", prompt)
     if "⟦" not in prompt:
         return prompt
     if has_frame:
@@ -161,7 +165,18 @@ class Runner:
                 if not frame.is_file():
                     last_frame(Path(dep_output), frame)  # type: ignore[arg-type]
                 refs.insert(0, str(frame))
-            payload["prompt"] = continuity_prompt(self._prompt(row), has_frame)
+            prompt = self._prompt(row)
+            has_tail = False
+            if has_frame and "⟪" in prompt and len(refs) < 10:   # film asks for the previous scene's last seconds too
+                tail = self.clips_dir.parent / "frames" / f"{row.spec.after}.tail.mp4"
+                try:
+                    if not tail.is_file():
+                        tail_clip(Path(dep_output), tail)  # type: ignore[arg-type]
+                    refs.append(str(tail))   # last reference = the last video token in the prompt
+                    has_tail = True
+                except FactoryError as exc:
+                    self.log(f"… {row.job_id}: không cắt được đuôi cảnh trước, chỉ nối khung cuối ({exc})")
+            payload["prompt"] = continuity_prompt(prompt, has_frame, has_tail)
             if refs:
                 payload["images"] = [reference_for_api(p, self.refs_dir) for p in refs[:10]]  # muse2api: max 10 references
         except (OSError, ValueError, FactoryError) as exc:

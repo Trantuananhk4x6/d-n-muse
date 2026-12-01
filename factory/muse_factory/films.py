@@ -17,7 +17,7 @@ from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .jobs import ASPECTS, JobSpec
 from .library import Library, new_id
-from .media import assemble, concat_files, finish_video, write_srt
+from .media import TAIL_SECONDS, assemble, concat_files, finish_video, write_srt
 from .samples import SampleLibrary
 from .store import DONE, JobRow
 from .writer import GENRES, save_episodes
@@ -56,7 +56,7 @@ ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân
 REAL_SKIN = "Người thật: da có lỗ chân lông và khuyết điểm nhỏ, tóc từng sợi, không bóng nhựa, không làm mịn kiểu AI."
 MAX_REFS = 10         # muse2api accepts at most 10 reference files per job (images + audio + video)
 MAX_CHAIN = 4         # after this many chained shots, re-anchor faces on the character photos
-EDIT_VERSION = 2      # bump when the editing recipe changes so finished episodes re-assemble
+EDIT_VERSION = 3      # bump when the editing recipe changes so finished episodes re-assemble
 NO_TEXT = "RÀNG BUỘC: không chèn chữ, phụ đề hay logo lên hình; không đổi mặt nhân vật."
 NO_TEXT_AD = ("RÀNG BUỘC: không chèn chữ hay phụ đề lên hình (chữ in sẵn trên bao bì sản phẩm giữ nguyên); "
               "không đổi mặt nhân vật; không làm méo sản phẩm.")
@@ -218,6 +218,8 @@ def new_film(lib: Library, body: dict) -> dict:
         "split": split if split in ("auto", "ep1", "ep2", "ep3", "ep5", "custom") else "auto",
         "target_scenes": total or None,
         "cast": cast, "chain": bool(body.get("chain", True)),
+        # chained scenes also get the previous scene's last seconds as a motion reference
+        "chain_tail": bool(body.get("chain", True)) and bool(body.get("chain_tail", True)),
         "sample_folder": str(body.get("sample_folder") or "") or None,
         # scene k copies shot k of the sample folder (camera, framing, motion, timing)
         "follow_samples": bool(body.get("follow_samples")) and bool(body.get("sample_folder")),
@@ -272,6 +274,7 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
     images: list[str] = []
     lines = [f"PHONG CÁCH: {style_text(film)}." + (f" {style_note}" if style_note else "")]
     offset = 0  # image tokens already reserved before the faces
+    tail = ""   # chained: sentence about the previous scene's tail clip (a video reference)
     if keyframe and not for_image:
         images.append(str(keyframe))
         lines.append("KHUNG MỞ ĐẦU: [图1] là khung hình đầu tiên đã duyệt; giữ nguyên người và cảnh trong đó, "
@@ -279,10 +282,15 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
         offset = 1
     elif chain and not for_image:
         end = (prev or {}).get("end_state") or ""
+        if film.get("chain_tail"):   # the runner appends the previous scene's tail as the last video
+            tok = f"[视频{2 if style_clip else 1}]"
+            tail = (f" ⟪{tok} là {TAIL_SECONDS:g} giây cuối của cảnh trước, chỉ để nối chuyển động: tiếp tục "
+                    f"đúng hướng, tốc độ và nhịp chuyển động của nhân vật và máy quay trong {tok}; không lặp lại "
+                    f"đoạn đó, cảnh mới bắt đầu ngay sau khung cuối của {tok}.⟫")
         lines.append("⟦LIỀN MẠCH: [图1] là khung hình cuối của cảnh trước. Khung đầu tiên trùng khớp [图1] (góc máy, "
                      "cỡ cảnh, ống kính, vị trí nhân vật, ánh sáng, màu); máy tiếp tục chuyển động đang dở cùng tốc "
                      "độ, như một cú máy liền không cắt." + (f" Bắt đầu đúng từ trạng thái cuối cảnh trước: {end}."
-                                                             if end else "") + "⟧")
+                                                             if end else "") + tail + "⟧")
         offset = 1  # the runner inserts that frame in front of the faces
     if scene.get("location"):
         lines.append(f"BỐI CẢNH: {scene['location']}.")
@@ -317,7 +325,7 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
                   for n in scene.get("characters") or [] if n in chars]
     place = identity.scene_location(ident, scene)
     # faces get what the reference budget leaves after the frame, location, product, voice and style clip
-    avail = MAX_REFS - offset - (1 if place else 0) - (2 if film.get("kind") == "ad" else 0) - (
+    avail = MAX_REFS - offset - (1 if tail else 0) - (1 if place else 0) - (2 if film.get("kind") == "ad" else 0) - (
         1 if scene.get("dialogue") and not for_image else 0) - (1 if style_clip and not for_image else 0)
     per_char = max(1, min(3, avail // max(1, len(people))))
     faces = 0
