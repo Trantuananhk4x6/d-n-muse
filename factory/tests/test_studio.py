@@ -8,7 +8,6 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock

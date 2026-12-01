@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import subprocess
+import shutil
 import tempfile
 import time
 import unittest
@@ -32,7 +34,7 @@ class FakeImages:
         self.prompts: list[str] = []
         self.refs: list[int] = []
 
-    def create_image(self, prompt: str, images: list[str], aspect: str = "3:4") -> str:
+    def create_image(self, prompt: str, images: list[str], aspect: str = "3:4", idempotency: str = "") -> str:
         self.prompts.append(prompt)
         self.refs.append(len(images))
         return f"t{len(self.prompts)}"
@@ -100,9 +102,60 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual(len(files), 2)
         self.assertIn("Nồi inox [图1]", prompt)                 # products before places
         self.assertIn("Bếp [图2]", prompt)
-        self.assertIn('"Giữ ấm cả bữa"', prompt)
+        self.assertNotIn("Giữ ấm cả bữa", prompt)               # the studio prints the headline itself
+        self.assertIn("Chừa phần dưới khung", prompt)
         self.assertNotIn("SP1", prompt)
         self.assertEqual(len(camp.fallback_plan(c)), 3)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_headline_is_printed_and_follows_edits_without_redrawing(self) -> None:
+        c = camp.new_campaign(self.s, self.brief(text="title"))
+        base = camp.folder(self.s, c["id"])
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=400x500:d=1",
+                        "-frames:v", "1", str(base / "a01-x-1.png")], check=True, capture_output=True)
+        shot = camp._shot(1, "A", "SP1 trên bàn", ["SP1"], "Sáng nào cũng cần nhau")
+        shot["file"] = "a01-x-1.png"
+        c["shots"] = [shot]
+        self.assertTrue(camp.retitle(self.s, c))
+        titled = shot["file"]
+        self.assertIn(camp.TITLED, titled)
+        self.assertTrue((base / titled).is_file())
+        self.assertEqual(camp.raw_name(titled, base), "a01-x-1.png")
+        self.assertFalse(camp.retitle(self.s, c))                      # nothing changed
+        shot["headline"] = "Ấm cả bữa"
+        self.assertTrue(camp.retitle(self.s, c))
+        self.assertNotEqual(shot["file"], titled)
+        c["text"] = "none"
+        self.assertTrue(camp.retitle(self.s, c))
+        self.assertEqual(shot["file"], "a01-x-1.png")                  # back to the clean picture
+
+    def test_headline_lines_break_at_punctuation(self) -> None:
+        self.assertEqual(camp._lines("Ngụm đầu, đầu óc nhẹ tênh"), ["Ngụm đầu,", "đầu óc nhẹ tênh"])
+        self.assertEqual(camp._lines("Giữ ấm cả bữa"), ["Giữ ấm cả bữa"])
+        self.assertEqual(len(camp._lines("Chậm một chút mới ngon")), 2)
+
+    def test_every_shot_gets_its_own_framing_and_close_ups_drop_faces(self) -> None:
+        lan = upload(self.s, "lan.png", PNG + b"lan")
+        base = self.brief()
+        refs = [{"role": "character", "source": "media", "id": lan, "name": "Lan"}] + [
+            {k: r[k] for k in ("role", "source", "id", "name")} for r in base["refs"]]
+        c = camp.new_campaign(self.s, camp.clean_brief({"purpose": "san-pham", "output": "image", "count": 4,
+                                                        "idea": "Nồi inox", "refs": refs}, self.s, self.lib))
+        tags = {r["role"]: r["tag"] for r in c["refs"]}
+        self.assertIn("character", tags)
+        frames = [camp.frame_for(c, n) for n in range(4)]
+        self.assertEqual(len(set(frames)), 4)                       # never the same framing twice
+        request = camp.plan_request(c, [])
+        for n, f in enumerate(frames, start=1):
+            self.assertIn(f"- Shot {n}: {camp.FRAMES[f][1]}", request)
+        close = next(n for n, f in enumerate(frames) if not camp.FRAMES[f][2])
+        items = [{"prompt": f"{tags['character']} và {tags.get('product', '')}", "refs": list(tags.values())}] * 4
+        shots = camp.parse_plan(json.dumps({"shots": items}), c)
+        self.assertNotIn(tags["character"], shots[close]["refs"])   # no face reference in a no-people shot
+        prompt, _files = camp.shot_prompt(self.s, self.lib, c, shots[close])
+        self.assertTrue(prompt.startswith("KHUNG HÌNH: "))
+        for shot in camp.fallback_plan(c):
+            self.assertIn(shot["frame"], camp.FRAMES)
 
     def test_planner_sees_reference_pictures_and_falls_back_without_them(self) -> None:
         c = camp.new_campaign(self.s, self.brief())
@@ -129,6 +182,38 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual(len(fake.prompts), 2)
         self.assertIn("lành mạnh", fake.prompts[1])
         self.assertEqual(fake.refs, [1, 1])
+
+    def test_busy_or_slow_server_never_queues_a_picture_twice(self) -> None:
+        c = camp.new_campaign(self.s, self.brief())
+        shot = camp._shot(1, "x", "SP1 trên bàn", ["SP1"])
+
+        class Busy(FakeImages):
+            def __init__(self) -> None:
+                super().__init__()
+                self.keys: list[str] = []
+                self.full, self.lost = 2, 1
+
+            def create_image(self, prompt, images, aspect="3:4", idempotency=""):
+                self.keys.append(idempotency)
+                if self.full:                       # Muse: "Image queue is full; retry later"
+                    self.full -= 1
+                    raise ApiError(429, "Image queue is full; retry later")
+                if len(self.prompts) and idempotency in self.keys[:-1]:
+                    return f"t{len(self.prompts)}"  # same key -> the task already queued
+                return super().create_image(prompt, images, aspect)
+
+            def get_image(self, task):
+                if self.lost:                       # one slow poll: keep the task, do not resend
+                    self.lost -= 1
+                    raise ApiError(0, "timed out")
+                return super().get_image(task)
+
+        fake, waits = Busy(), []
+        name = camp.render_image(self.s, self.lib, fake, c, shot, poll=waits.append)
+        self.assertTrue((camp.folder(self.s, c["id"]) / name).is_file())
+        self.assertEqual(len(fake.prompts), 1)               # drawn once
+        self.assertEqual(len(set(fake.keys)), 1)             # every retry carried the same key
+        self.assertTrue(all(w >= 10 for w in waits))         # waited its turn, no hammering
 
     def test_edited_shots_keep_results_of_unchanged_ones(self) -> None:
         c = camp.new_campaign(self.s, self.brief())
@@ -207,6 +292,17 @@ class StudioCampaignTest(unittest.TestCase):
         self.assertEqual(self.studio.campaigns()["items"][0]["id"], cid)
         self.studio.campaign_action(cid, "delete", {})
         self.assertEqual(self.studio.campaigns()["items"], [])
+
+    def test_restart_resumes_pictures_that_were_being_drawn(self) -> None:
+        pid = upload(self.s, "sp.png")
+        c = camp.new_campaign(self.s, camp.clean_brief(
+            {"count": 1, "refs": [{"role": "product", "source": "media", "id": pid}]}, self.s, self.studio.lib))
+        shot = dict(camp._shot(1, "a", "SP1", ["SP1"]), status="working")
+        camp.update(self.s, c["id"], shots=[shot], plan_status="done")
+        self.studio.client = FakeImages()  # type: ignore[assignment]
+        self.studio.recover()
+        self.wait()
+        self.assertEqual(self.studio.campaign(c["id"])["shots"][0]["status"], "done")
 
     def test_writer_failure_still_gives_a_plan(self) -> None:
         def down(prompt: str, system: str = "", images: list | None = None) -> str:

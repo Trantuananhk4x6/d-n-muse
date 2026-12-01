@@ -13,7 +13,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from muse_factory.characters import new_character
+from muse_factory.characters import ANGLES, new_character
 from muse_factory.config import Settings
 from muse_factory.errors import FactoryError
 from muse_factory.films import base_job, new_film
@@ -102,7 +102,7 @@ class StudioFilmsTest(unittest.TestCase):
         self.assertEqual(self.call(f"/api/characters/{cid}/nope", {})[0], 404)
         code, listing = self.call("/api/characters")
         self.assertEqual([c["name"] for c in listing["characters"]], ["Lan Anh"])
-        self.assertEqual(len(listing["angles"]), 4)
+        self.assertEqual(len(listing["angles"]), len(ANGLES))
 
     def test_character_in_a_film_cannot_be_deleted(self) -> None:
         char = new_character(self.lib, "Minh", "", [(b"x", ".png")])
@@ -340,7 +340,7 @@ class RecoverTest(unittest.TestCase):
         # unfinished background work carries on by itself instead of waiting for a click
         self.assertCountEqual(calls, [("script", film["id"], True), ("keyframes", film["id"]),
                                       ("identity-draw", film["id"]),
-                                      ("angles", char["id"], ["nghieng-trai", "nghieng-phai", "toan-than"])])
+                                      ("angles", char["id"], [k for k, *_ in ANGLES if k != "chinh-dien"])])
         self.assertFalse(self.studio.running("lo-dung"))
         deadline = time.time() + 15
         while time.time() < deadline and self.counts("lo-chay")["done"] != 1:

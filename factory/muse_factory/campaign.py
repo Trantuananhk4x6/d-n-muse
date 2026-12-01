@@ -21,12 +21,12 @@ from .batch import list_media, media_dir
 from .characters import face_refs
 from .client import ApiError, MuseClient, reference_for_api
 from .config import Settings
-from .errors import FactoryError
+from .errors import FactoryError, is_transient
 from .heal import is_refusal, soften
 from .jobs import JobSpec
 from .jsonfile import read_json, write_json
 from .library import Library, new_id
-from .media import _ffmpeg
+from .media import _ffmpeg, _font
 
 CAMPAIGN_DIR = "quang-cao"
 MAX_SHOTS = 24
@@ -77,17 +77,59 @@ STYLES = {
                        "nhân vật giữ đặc điểm nhận diện theo ảnh"),
 }
 TEXT_MODES = ("none", "title")
+
+# Framing per shot, assigned by the code (not left to the writer) so a set never repeats itself:
+# key -> (short Vietnamese title, framing that leads the prompt, people allowed in frame)
+FRAMES: dict[str, tuple[str, str, bool]] = {
+    "hero": ("Ảnh chủ đạo", "ảnh chủ đạo, chủ thể chính rõ ràng ở trung tâm, nhìn là hiểu thông điệp", True),
+    "lifestyle": ("Khoảnh khắc thật", "trung cảnh một khoảnh khắc đời thường đang diễn ra trong bối cảnh thật, "
+                                      "tự nhiên như ảnh chụp lén", True),
+    "detail": ("Cận chi tiết", "CẬN CẢNH MACRO chỉ có sản phẩm hoặc chi tiết đắt giá, lấp đầy khung, nền mờ; "
+                               "không có khuôn mặt người, nhiều nhất chỉ thấy bàn tay", False),
+    "flatlay": ("Từ trên xuống", "góc chụp thẳng từ trên xuống, bày trí gọn gàng có chủ đích, khoảng trống sạch",
+                False),
+    "emotion": ("Cảm xúc", "cận mặt nhân vật với cảm xúc thật (cười, thích thú, nhẹ nhõm), sản phẩm nằm trong "
+                           "khung nhưng không che mặt", True),
+    "pov": ("Góc nhìn người dùng", "góc nhìn thứ nhất qua tay người dùng đang cầm hoặc dùng sản phẩm", False),
+    "space": ("Khoảng trống cho chữ", "bố cục tối giản, chủ thể lệch về một phía, khoảng trống lớn sạch sẽ để "
+                                      "đặt chữ quảng cáo", True),
+    "wide": ("Toàn cảnh", "toàn cảnh thiết lập không gian, người nhỏ trong khung, ánh sáng đẹp", True),
+    "full": ("Toàn thân", "toàn thân người mẫu, tư thế tự tin, thấy rõ trọn bộ trang phục", True),
+    "three": ("Ba phần tư", "góc ba phần tư nửa người, dáng tự nhiên, nhấn vào trang phục và thần thái", True),
+    "face": ("Gương mặt lớn", "mặt người to chiếm nửa khung, biểu cảm mạnh, nền đơn giản tương phản cao", True),
+    "turn": ("Nhiều tư thế", "cùng nhân vật ở tư thế và biểu cảm khác, giữ nguyên đặc điểm nhận diện", True),
+    "setup": ("Mở đầu", "khoảnh khắc mở đầu câu chuyện, giới thiệu nhân vật và nơi chốn", True),
+    "turnpoint": ("Bước ngoặt", "khoảnh khắc bước ngoặt, hành động hoặc cảm xúc dâng cao", True),
+    "payoff": ("Kết", "khoảnh khắc kết ấm áp, giải toả, nhân vật và sản phẩm cùng hiện diện", True),
+}
+PURPOSE_FRAMES: dict[str, tuple[str, ...]] = {
+    "san-pham": ("hero", "detail", "lifestyle", "flatlay", "emotion", "space", "pov", "wide"),
+    "thoi-trang": ("full", "three", "detail", "lifestyle", "space", "face", "wide", "hero"),
+    "mang-xa-hoi": ("lifestyle", "detail", "emotion", "pov", "hero", "flatlay", "space", "wide"),
+    "thumbnail": ("face", "hero", "emotion", "detail", "space", "lifestyle", "wide", "pov"),
+    "poster": ("space", "hero", "wide", "detail", "emotion", "flatlay", "lifestyle", "three"),
+    "concept": ("hero", "turn", "full", "face", "detail", "three", "lifestyle", "wide"),
+    "cau-chuyen": ("setup", "lifestyle", "turnpoint", "emotion", "detail", "payoff", "wide", "space"),
+    "mon-an": ("hero", "flatlay", "detail", "lifestyle", "pov", "space", "emotion", "wide"),
+}
+
+
+def frame_for(c: dict, n: int) -> str:
+    """Framing key of shot n (0-based) in this campaign."""
+    order = PURPOSE_FRAMES.get(c.get("purpose") or "", PURPOSE_FRAMES["san-pham"])
+    return order[n % len(order)]
 _TAG = re.compile(r"\b(NV|SP|BC)\s?(\d{1,2})\b")
 _LOCK = threading.RLock()
 
 SYSTEM = (
     "You are the creative director of a top advertising studio. You plan a set of AI-generated "
-    "{kind} for one brief. Every shot must be visibly different (angle, framing, action, setting or "
-    "moment) while the people, products and places stay exactly the ones in the references. "
-    "Write every prompt in Vietnamese, concrete and visual: subject, action, composition, camera, "
-    "light, background, mood. Refer to references ONLY by their tags (NV1, SP1, BC1...) and list the "
-    "tags each shot uses. Never invent a brand name or text that is not in the brief. "
-    "Answer with JSON only."
+    "{kind} for one brief. First find the single insight that makes this audience care, then let every "
+    "shot serve it. Each shot has a FIXED framing given in the request: obey it exactly, so the set never "
+    "repeats itself, while the people, products and places stay exactly the ones in the references. "
+    "Write every prompt in Vietnamese, 50-90 words, concrete and visual, in this order: framing, subject "
+    "and action, setting, light, mood. Refer to references ONLY by their tags (NV1, SP1, BC1...) and list "
+    "the tags each shot uses. Do not use NV tags in shots whose framing has no people. Never put text, "
+    "signs or captions inside the picture and never invent a brand name. Answer with JSON only."
 )
 
 
@@ -267,11 +309,16 @@ def plan_request(c: dict, shown: list[str]) -> str:
         lines.append(f"Each clip is {c['seconds']} seconds: describe one continuous action with clear camera "
                      "movement (push-in, orbit, tracking, reveal), natural motion and a strong final frame. "
                      "No hard cuts inside a clip, calm readable pacing.")
-    if c["text"] == "title":
-        lines.append("Each shot carries one short Vietnamese headline (max 6 words, punchy, correct spelling) "
-                     "in field 'headline'; compose with clean space for it.")
+    if c["text"] == "title" and c["output"] == "image":
+        lines.append("Each shot carries one short Vietnamese headline (max 6 words, punchy, correct diacritics, "
+                     "speaking to the insight) in field 'headline'. The studio prints it on the picture "
+                     "afterwards, so the picture itself has NO text: keep the lower third calm for it.")
     else:
         lines.append("No text in the image: leave 'headline' empty.")
+    lines.append("Framing of each shot (mandatory, in this order; start each prompt with it):")
+    for n in range(c["count"]):
+        title, framing, people = FRAMES[frame_for(c, n)]
+        lines.append(f"- Shot {n + 1}: {framing}" + ("" if people else " (no people, no NV tags)"))
     if c.get("brand"):
         lines.append(f"Brand: {c['brand']}.")
     lines.append("Brief / idea: " + (c["idea"] or "(none: infer the best campaign from the references)"))
@@ -313,9 +360,13 @@ def parse_plan(text: str, c: dict) -> list[dict]:
         prompt = str(item["prompt"]).strip()[:1500]
         wanted = [str(t).replace(" ", "") for t in item.get("refs") or []]
         wanted += [f"{a}{b}" for a, b in _TAG.findall(prompt)]
-        shots.append(_shot(len(shots) + 1, str(item.get("title") or "").strip()[:60], prompt,
-                           [t for t in dict.fromkeys(wanted) if t in tags],
-                           str(item.get("headline") or "").strip()[:80] if c["text"] == "title" else ""))
+        frame = frame_for(c, len(shots))
+        people = FRAMES[frame][2]
+        refs = [t for t in dict.fromkeys(wanted) if t in tags and (people or not t.startswith("NV"))]
+        shot = _shot(len(shots) + 1, str(item.get("title") or "").strip()[:60], prompt, refs,
+                     str(item.get("headline") or "").strip()[:80] if c["text"] == "title" else "")
+        shot["frame"] = frame
+        shots.append(shot)
     if not shots:
         raise ValueError("empty plan")
     return shots
@@ -335,12 +386,17 @@ FALLBACK_ANGLES = (
 
 def fallback_plan(c: dict) -> list[dict]:
     """No writer answered: still give N distinct, usable shots built from the brief."""
-    tags = [r["tag"] for r in c["refs"]]
-    subject = " cùng ".join(tags) if tags else "chủ thể chính"
     idea = c["idea"] or _purpose(c["purpose"])[0]
-    return [_shot(i + 1, FALLBACK_ANGLES[i % len(FALLBACK_ANGLES)].split(",")[0].capitalize(),
-                  f"{idea}. {subject}, {FALLBACK_ANGLES[i % len(FALLBACK_ANGLES)]}.", tags)
-            for i in range(c["count"])]
+    shots = []
+    for i in range(c["count"]):
+        frame = frame_for(c, i)
+        title, framing, people = FRAMES[frame]
+        tags = [r["tag"] for r in c["refs"] if people or r["role"] != "character"]
+        subject = " cùng ".join(tags) if tags else "chủ thể chính"
+        shot = _shot(i + 1, title, f"{framing.capitalize()}. {idea}. {subject}.", tags)
+        shot["frame"] = frame
+        shots.append(shot)
+    return shots
 
 
 def plan(s: Settings, lib: Library, client: MuseClient, c: dict) -> list[dict]:
@@ -369,6 +425,9 @@ def plan(s: Settings, lib: Library, client: MuseClient, c: dict) -> list[dict]:
 def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, list[str]]:
     """Shot text with tags turned into [图N] tokens + the reference files in token order."""
     by_tag = {r["tag"]: r for r in c["refs"]}
+    frame = FRAMES.get(shot.get("frame") or "")
+    if frame and not frame[2]:  # a no-people framing never gets a face reference
+        by_tag = {t: r for t, r in by_tag.items() if r["role"] != "character"}
     tags = [t for t in shot.get("refs") or [] if t in by_tag]
     tags += [f"{a}{b}" for a, b in _TAG.findall(shot["prompt"]) if f"{a}{b}" in by_tag and f"{a}{b}" not in tags]
     tags.sort(key=lambda t: ROLE_ORDER.index(by_tag[t]["role"]))
@@ -391,61 +450,149 @@ def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, li
             locks.append(f"{label} giữ đúng hình dáng, màu sắc, logo và chữ trên bao bì như {tok}")
         else:
             locks.append(f"bối cảnh đúng như {tok}")
-    body = _TAG.sub(lambda m: tokens.get(f"{m.group(1)}{m.group(2)}", by_tag.get(
-        f"{m.group(1)}{m.group(2)}", {}).get("name") or ""), shot["prompt"])
-    parts = [body.strip().rstrip(".") + "."]
+    names = {r["tag"]: r["name"] for r in c["refs"]}
+    body = _TAG.sub(lambda m: tokens.get(f"{m.group(1)}{m.group(2)}", names.get(
+        f"{m.group(1)}{m.group(2)}") or ""), shot["prompt"])
+    parts = [f"KHUNG HÌNH: {frame[1]}." if frame else "", body.strip().rstrip(".") + "."]
     if locks:
         parts.append("Tham chiếu: " + "; ".join(locks) + ".")
     parts.append(f"Phong cách: {STYLES[c['style']][1]}.")
     if c["output"] == "image":
         parts.append(f"Khung hình {c['aspect']}, bố cục chuyên nghiệp, sắc nét, không méo tay chân hay khuôn mặt.")
-        if c["text"] == "title" and shot.get("headline"):
-            parts.append(f'Có dòng tiêu đề lớn, rõ, đúng chính tả tiếng Việt: "{shot["headline"]}", '
-                         "đặt ở vùng trống, không che sản phẩm hay khuôn mặt.")
-        else:
-            parts.append("Không chèn chữ, logo hay watermark nào ngoài chữ có sẵn trên sản phẩm.")
+        if c["text"] == "title" and shot.get("headline"):  # the studio prints the headline afterwards
+            parts.append("Chừa phần dưới khung yên tĩnh, ít chi tiết để đặt tiêu đề.")
+        parts.append("Không chèn chữ, biển hiệu, logo hay watermark nào ngoài chữ có sẵn trên sản phẩm.")
     else:
         parts.append("Chuyển động mượt, máy quay ổn định, nhịp chậm rãi dễ xem, không cắt cảnh đột ngột, "
                      "giải phẫu tay chân và khuôn mặt tự nhiên.")
     if c.get("brand"):
         parts.append(f"Thương hiệu: {c['brand']}.")
-    return " ".join(parts), files
+    return " ".join(p for p in parts if p), files
+
+
+# ---- headline printed on the picture (correct Vietnamese, unlike text drawn by the model) ------
+TITLED = "-tieu-de-"
+
+
+def raw_name(name: str, base: Path) -> str:
+    """The untitled picture behind a titled one (names are <raw stem>-tieu-de-<hash>.jpg)."""
+    if TITLED not in name:
+        return name
+    stem = name.split(TITLED)[0]
+    return next((f"{stem}{ext}" for ext in (".webp", ".png", ".jpg", ".jpeg") if (base / f"{stem}{ext}").is_file()),
+                name)
+
+
+def _lines(text: str) -> list[str]:
+    """One line, or two balanced ones broken after punctuation when possible (never inside a phrase
+    like "đầu óc")."""
+    words = text.split()
+    if len(text) <= 18 or len(words) < 2:
+        return [text]
+    gap = lambda i: abs(len(" ".join(words[:i])) - len(" ".join(words[i:])))  # noqa: E731
+    pauses = [i for i in range(1, len(words)) if words[i - 1][-1] in ",;:.!?–-" and gap(i) <= len(text) * 0.6]
+    best = min(pauses or range(1, len(words)), key=gap)
+    return [" ".join(words[:best]), " ".join(words[best:])]
+
+
+def add_title(src: Path, headline: str) -> Path:
+    """Print the headline on a copy of the picture: bold white type over a soft dark fade at the bottom."""
+    import hashlib
+    dest = src.with_name(f"{src.stem}{TITLED}{hashlib.sha1(headline.encode()).hexdigest()[:6]}.jpg")
+    if dest.is_file():
+        return dest
+    font = _font()
+    if not font:
+        return src
+    lines = _lines(headline.strip())
+    longest = max(len(x) for x in lines)
+    work = src.parent
+    fontfile = font.replace("\\", "/").replace(":", "\\:")
+    size = f"min(h*0.075\\,w*1.55/{longest})"
+    shade = "(1-0.75*max(0\\,(Y-H*0.5)/(H*0.5)))"   # 0 % at mid height -> 75 % darker at the bottom
+    fade = f"format=rgb24,geq=r='r(X\\,Y)*{shade}':g='g(X\\,Y)*{shade}':b='b(X\\,Y)*{shade}'"
+    filters = [fade]
+    for i, line in enumerate(lines):
+        (work / f".title{i}.txt").write_text(line, encoding="utf-8", newline="")
+        row = len(lines) - i  # 1 = last line
+        filters.append(f"drawtext=fontfile='{fontfile}':textfile=.title{i}.txt:expansion=none:fontsize={size}:"
+                       f"fontcolor=white:borderw=2:bordercolor=black@0.35:shadowcolor=black@0.55:shadowx=0:shadowy=3:x=(w-text_w)/2:"
+                       f"y=h*0.95-{row}*text_h*1.3")
+    try:
+        _ffmpeg(["-i", src.name, "-vf", ",".join(filters), "-q:v", "2", dest.name], 120, "in tiêu đề", cwd=work)
+    finally:
+        for i in range(len(lines)):
+            (work / f".title{i}.txt").unlink(missing_ok=True)
+    return dest
+
+
+def retitle(s: Settings, c: dict) -> bool:
+    """Bring every drawn picture's printed headline in line with the shot (after edits). No Muse call."""
+    changed = False
+    base = folder(s, c["id"])
+    for shot in c.get("shots") or []:
+        if not shot.get("file") or c.get("output") != "image":
+            continue
+        raw = raw_name(shot["file"], base)
+        if not (base / raw).is_file():
+            continue
+        want = raw
+        if c.get("text") == "title" and shot.get("headline"):
+            want = add_title(base / raw, shot["headline"]).name
+        if want != shot["file"]:
+            shot["file"], changed = want, True
+    return changed
 
 
 # ---- rendering -----------------------------------------------------------------
-IMAGE_TRIES = 3
+IMAGE_TRIES = 3          # prompt versions: the original + softened ones after a refusal
+IMAGE_WAIT = 1500.0      # give up on one picture after this long (it may queue behind film clips)
 
 
 def render_image(s: Settings, lib: Library, client: MuseClient, c: dict, shot: dict,
-                 poll: Callable[[float], object] = time.sleep, timeout: float = 600) -> str:
-    """One picture; Muse refusals get a softer prompt, busy/timeout errors another try."""
+                 poll: Callable[[float], object] = time.sleep, timeout: float = IMAGE_WAIT) -> str:
+    """One picture. A refusal gets a softer prompt; a busy, full or slow server is waited out while
+    the SAME task keeps being polled (the idempotency key makes a re-sent request reuse it), so a
+    network hiccup never queues the picture twice."""
     prompt, files = shot_prompt(s, lib, c, shot)
     dest = folder(s, c["id"]) / f"{shot['key']}-{int(time.time())}.webp"
-    last: Exception | None = None
-    for attempt in range(1, IMAGE_TRIES + 1):
-        text = soften(prompt, attempt - 1, getattr(client, "chat", None)) if last and is_refusal(str(last)) else prompt
+    refs = [reference_for_api(p, dest.parent) for p in files]
+    run = f"qc-{c['id']}-{shot['key']}-{int(time.time())}"
+    deadline = time.time() + timeout
+    text, soft, task, waits = prompt, 0, "", 0
+    while True:
         try:
-            task = client.create_image(text, [reference_for_api(p, dest.parent) for p in files], c["aspect"])
-            deadline = time.time() + timeout
-            while True:
-                res = client.get_image(task)
-                status = res.get("status")
-                if status == "completed":
-                    url = ((res.get("data") or [{}])[0]).get("url")
-                    if not url:
-                        raise FactoryError("Muse không trả ảnh")
-                    client.download(url, dest)
-                    return dest.name
-                if status == "failed":
-                    raise FactoryError(str(res.get("error") or "Muse không vẽ được"))
-                if time.time() > deadline:
-                    raise FactoryError("Quá lâu chưa vẽ xong")
-                poll(4)
+            if not task:
+                task = client.create_image(text, refs, c["aspect"], idempotency=f"{run}-{soft}")
+            res = client.get_image(task)
+            status = res.get("status")
+            if status == "completed":
+                url = ((res.get("data") or [{}])[0]).get("url")
+                if not url:
+                    raise FactoryError("Muse không trả ảnh")
+                client.download(url, dest)
+                break
+            if status == "failed":
+                raise FactoryError(str(res.get("error") or "Muse không vẽ được"))
+            if time.time() > deadline:
+                raise FactoryError("Quá lâu chưa vẽ xong, bấm Thử lại sau")
+            poll(4)
         except (ApiError, FactoryError) as exc:
-            last = exc
-            if attempt < IMAGE_TRIES and not is_refusal(str(exc)):
-                poll(10 * attempt)
-    raise FactoryError(str(last))
+            if is_refusal(str(exc)) and soft < IMAGE_TRIES - 1:
+                soft += 1
+                text, task = soften(prompt, soft - 1, getattr(client, "chat", None)), ""
+                continue
+            busy = isinstance(exc, ApiError) and (exc.status == 429 or is_transient(exc))
+            if not busy or time.time() > deadline:
+                raise FactoryError(str(exc)) from None
+            waits += 1
+            poll(min(60, 10 * waits))   # Muse busy with film clips or a full queue: wait our turn
+    if c.get("text") == "title" and shot.get("headline"):
+        try:
+            return add_title(dest, shot["headline"]).name
+        except FactoryError:
+            return dest.name  # an untitled picture beats no picture
+    return dest.name
 
 
 def batch_name(cid: str) -> str:

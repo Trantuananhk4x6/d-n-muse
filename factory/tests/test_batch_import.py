@@ -99,8 +99,9 @@ class _Chat:
         self.answer = answer
         self.prompts: list[str] = []
 
-    def chat(self, prompt: str, system: str = "") -> str:
+    def chat(self, prompt: str, system: str = "", images: list | None = None) -> str:
         self.prompts.append(prompt)
+        self.images = images or []
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -136,6 +137,20 @@ class BatchWriterTest(unittest.TestCase):
         self.assertEqual(out["prompts"], ["Cận cảnh [Ảnh 1] xoay trên nền đá", "cô gái cười", "Son [Ảnh 1] lấp lánh"])
         self.assertEqual(out["kept"], 1)
         self.assertIn("[Ảnh 1] = son-do", chat.prompts[0])
+
+    def test_writer_sees_each_rows_first_picture(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "m1.png").write_bytes(PNG)
+            index = {"m1": {"kind": "image", "name": "vay-hoa", "file": "m1.png"},
+                     "gone": {"kind": "image", "name": "x", "file": "missing.png"}}
+            rows = [{"prompt": "Làm [Ảnh 1] chuyển động", "media": ["m1"]}, {"prompt": "cảnh biển", "media": ["gone"]}]
+            chat = _Chat('{"prompts": []}')
+            batch_ai.polish(chat, rows, index, folder=Path(tmp))  # type: ignore[arg-type]
+        self.assertEqual(len(chat.images), 1)
+        self.assertIn(chat.images[0][0], ("image/jpeg", "image/png"))   # 1 px PNG may go as it is
+        self.assertIn("ảnh thứ 1 = tư liệu đầu của dòng #1", chat.prompts[0])
 
 
 if __name__ == "__main__":

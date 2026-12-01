@@ -17,7 +17,7 @@ import unicodedata
 from pathlib import Path
 from typing import Callable
 
-from .client import ApiError, MuseClient, reference_for_api
+from .client import ApiError, MuseClient
 from .errors import FactoryError
 from .library import Library
 
@@ -31,14 +31,15 @@ LOCATION_PROMPT = ("Ảnh toàn cảnh tham chiếu bối cảnh phim, không c�
 
 ANALYZE_PROMPT = """Đọc phân cảnh phim "{title}" dưới đây và lập BỘ NHẬN DIỆN để mọi cảnh quay đồng nhất.
 1. "characters": mọi nhân vật có tên hoặc vai cố định (kể cả vai phụ lặp lại như "Bà Năm"). "look" phải cố định
-   suốt phim: giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định (màu, kiểu). Nhân vật có sẵn:
+   suốt phim: giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định (màu, kiểu). "voice" cố định:
+   giọng nam/nữ, tuổi, âm sắc, vùng miền, tốc độ nói. Nhân vật có sẵn:
 {cast}
 2. "locations": mọi bối cảnh lặp lại. "look" mô tả cố định: không gian, đồ đạc chính, màu tường/sàn, ánh sáng
    chủ đạo. Gộp các cách gọi khác nhau của cùng một nơi vào "aliases".
 3. "scenes": với mỗi id cảnh, ghi "location" (đúng tên trong locations) và "characters" (đúng tên trong characters).
 Phân cảnh (id | bối cảnh | nhân vật/người nói | hình ảnh):
 {scenes}
-Trả về JSON: {{"characters": [{{"name": "...", "look": "..."}}], "locations": [{{"name": "...", "look": "...",
+Trả về JSON: {{"characters": [{{"name": "...", "look": "...", "voice": "..."}}], "locations": [{{"name": "...", "look": "...",
 "aliases": ["..."]}}], "scenes": {{"<id>": {{"location": "...", "characters": ["..."]}}}}}}"""
 
 
@@ -61,6 +62,8 @@ def _clean_entries(items: object, limit: int, extra_keys: tuple[str, ...] = ()) 
             continue
         seen.add(name.lower())
         entry = {"name": name, "look": str(item.get("look") or "").strip()[:500]}
+        if "voice" in extra_keys:
+            entry["voice"] = str(item.get("voice") or "").strip()[:200]
         if "aliases" in extra_keys:
             entry["aliases"] = [str(a).strip()[:60] for a in item.get("aliases") or [] if str(a).strip()][:6]
         out.append(entry)
@@ -74,11 +77,12 @@ def merge(film: dict, characters: object, locations: object, cast: list[dict]) -
     ident = film.get("identity") or empty()
     by_name = {c["name"].lower(): c for c in ident["characters"]}
     cast_by_name = {c["name"].lower(): c for c in cast}
-    for entry in _clean_entries(characters, MAX_CHARACTERS):
+    for entry in _clean_entries(characters, MAX_CHARACTERS, ("voice",)):
         old = by_name.get(entry["name"].lower())
         member = cast_by_name.get(entry["name"].lower())
         if old:
             old["look"] = old.get("look") or entry["look"]
+            old["voice"] = old.get("voice") or entry["voice"]   # a voice, once given, never changes
             continue
         ident["characters"].append({**entry, "cid": member["id"] if member else None, "portrait": None,
                                     "status": "idle", "error": None})
@@ -239,6 +243,8 @@ def edit(lib: Library, fid: str, body: dict) -> dict:
             entry = _get(film, kind, name)
             if body.get("look") is not None:
                 entry["look"] = str(body["look"]).strip()[:500]
+            if kind == "c" and body.get("voice") is not None:
+                entry["voice"] = str(body["voice"]).strip()[:200]
         film["identity"] = ident
         return lib.save_film(film)
 

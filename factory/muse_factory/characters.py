@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import faces
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .library import Library, new_id as _new_id
@@ -20,13 +21,19 @@ from .media import extract_audio, probe
 MAX_PHOTOS = 8
 VOICE_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
 
-# (key, label, prompt) -- the first one becomes the main "sheet" portrait
+# (key, label, prompt) -- the first one becomes the main "sheet" portrait; full body stays last (tall)
 ANGLES = [
-    ("chinh-dien", "Chính diện", "cận cảnh chính diện, nhìn thẳng vào ống kính"),
+    ("chinh-dien", "Chính diện", "cận cảnh chính diện, nhìn thẳng vào ống kính, biểu cảm tự nhiên"),
+    ("cuoi", "Vui vẻ", "cận cảnh chính diện, biểu cảm vui tươi tự nhiên (người thì cười tươi)"),
     ("nghieng-trai", "Nghiêng trái", "cận cảnh nghiêng ba phần tư sang trái"),
     ("nghieng-phai", "Nghiêng phải", "cận cảnh nghiêng ba phần tư sang phải"),
+    ("ngang-trai", "Ngang trái", "cận cảnh nghiêng hẳn 90 độ sang trái, thấy rõ đường nét sống mũi, cằm, tai"),
+    ("ngang-phai", "Ngang phải", "cận cảnh nghiêng hẳn 90 độ sang phải, thấy rõ đường nét sống mũi, cằm, tai"),
+    ("nua-nguoi", "Nửa người", "trung cảnh từ thắt lưng trở lên, chính diện, thấy rõ vai và trang phục"),
     ("toan-than", "Toàn thân", "toàn thân, thấy rõ toàn bộ hình dáng (và trang phục nếu có)"),
 ]
+UNSCORED = ("ngang-trai", "ngang-phai")   # full profiles: face recognition cannot judge them
+ANGLE_TRIES = 3     # human faces: redraw an angle until it scores as the same person (keep the best)
 
 # Subject-agnostic: a cat stays a cat, an object stays that object -- never turned into a person.
 ANGLE_PROMPT = (
@@ -90,16 +97,32 @@ WIDE_SIZES = ("toàn cảnh", "flycam", "từ trên xuống", "góc cao")
 
 
 def face_refs(lib: Library, char: dict, count: int = 1, size: str = "") -> list[str]:
-    """Best face references for a shot. The user's own photos come first: they are the real
-    face, while the angles are Muse's redrawings and may have drifted. Angles only fill the
-    remaining slots, the one fitting the shot first (full body for wide shots)."""
+    """Best face references for a shot.
+
+    Analysed human characters (faces.analyze): clean crops of the real face come first (face,
+    then head and shoulders), then angles that still score as the same person; raw photos only
+    when they hold no one else. Otherwise the user's own photos come first: they are the real
+    face, while the angles are Muse's redrawings and may have drifted. Wide shots lead with the
+    full-body angle."""
     folder = lib.char_dir(char["id"])
-    by_view = {a["view"]: a["file"] for a in char.get("angles") or []}
+    by_view = {a["view"]: a["file"] for a in char.get("angles") or []
+               if a.get("score") is None or a["score"] >= faces.LOOSE}       # drifted angles never ride along
     photos = list(char.get("photos") or [])
     wide = any(w in (size or "").lower() for w in WIDE_SIZES)
-    angles = ([by_view.get("toan-than"), char.get("sheet")] if wide else [char.get("sheet")]) + [
-        by_view.get("nghieng-trai"), by_view.get("nghieng-phai"), by_view.get("toan-than")]
-    order = [*photos, *angles]
+    analysis = char.get("analysis") or {}
+    crops = {k: [p.name for p in faces.subject_refs(analysis, folder, k)] for k in ("face", "bust")}
+    if crops["face"]:
+        solo = [r["file"] for r in sorted(analysis.get("photos") or [], key=lambda r: -r["quality"])
+                if r["faces"] == 1 and r["size"]]
+        close = [crops["face"][0], *crops["bust"][:1], by_view.get("chinh-dien"), *crops["face"][1:2],
+                 by_view.get("nghieng-trai"), by_view.get("nghieng-phai"), by_view.get("cuoi"),
+                 *crops["bust"][1:2], by_view.get("nua-nguoi"), by_view.get("toan-than"), *solo]
+        order = [by_view.get("toan-than"), crops["face"][0], by_view.get("nua-nguoi"), *close] if wide else close
+    else:
+        angles = ([by_view.get("toan-than"), char.get("sheet")] if wide else [char.get("sheet")]) + [
+            by_view.get(k) for k in ("nghieng-trai", "nghieng-phai", "toan-than", "cuoi", "nua-nguoi",
+                                     "ngang-trai", "ngang-phai")]
+        order = [*photos, *angles]
     seen: list[str] = []
     for name in order:
         if name and name not in seen and (folder / name).is_file():
@@ -114,13 +137,23 @@ def voice_ref(lib: Library, char: dict) -> str | None:
 
 
 def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | None = None,
-                poll: Callable[[float], object] = time.sleep, timeout: float = 600) -> dict:
-    """Generate the multi-angle reference set with Muse images (cheap: ~0-1 % each)."""
+                poll: Callable[[float], object] = time.sleep, timeout: float = 600,
+                qc: faces.Detector | None = None) -> dict:
+    """Generate the multi-angle reference set with Muse images (cheap: ~0-1 % each).
+
+    With the face checker (qc) and an analysed human face, each angle is drawn from the clean
+    face crops and scored against them; a drifted one is redrawn (ANGLE_TRIES, best kept), and
+    its score is stored so face_refs can leave weak angles out."""
     char = lib.character(cid)
     folder = lib.char_dir(cid)
     photos = [folder / n for n in char.get("photos") or [] if (folder / n).is_file()][:4]
     if not photos:
         raise FactoryError("Nhân vật chưa có ảnh")
+    analysis = char.get("analysis") or {}
+    crop_face = faces.subject_refs(analysis, folder, "face")
+    if crop_face:   # the real face, cut clean: no other people, no warehouse behind
+        photos = [*crop_face[:2], *faces.subject_refs(analysis, folder, "bust")[:1], *crop_face[2:3]]
+    judge = qc if crop_face and qc is not None and qc.available() else None
     wanted = [a for a in ANGLES if not views or a[0] in views]
     desc = f"Trang phục và đặc điểm: {char['description']}. " if char.get("description") else ""
     angles = {a["view"]: a for a in char.get("angles") or []}
@@ -129,15 +162,34 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
         for i, (key, _label, view) in enumerate(wanted, start=1):
             refs = list(photos)
             front = angles.get("chinh-dien")
-            if key != "chinh-dien" and front and (folder / front["file"]).is_file():
+            if key != "chinh-dien" and front and (folder / front["file"]).is_file() and (
+                    front.get("score") is None or front["score"] >= faces.MATCH):
                 refs = [folder / front["file"], *photos[:3]]  # keep angles consistent with the front view
             tokens = "".join(f"[图{n}]" for n in range(1, len(refs) + 1))
-            task = client.create_image(ANGLE_PROMPT.format(view=view, tokens=tokens, desc=desc),
-                                       [reference_for_api(str(p), folder) for p in refs],
-                                       "9:16" if key == "toan-than" else "3:4")
             dest = folder / f"goc-{key}.webp"
-            _wait_image(client, task, dest, poll, timeout)
-            angles[key] = {"view": key, "file": dest.name}
+            best: tuple[float, Path] | None = None
+            for attempt in range(1, (ANGLE_TRIES if judge else 1) + 1):
+                if attempt > 1:
+                    lib.update_character(cid, sheet_progress=f"{i}/{len(wanted)}: vẽ lại lần {attempt} cho giống hơn")
+                task = client.create_image(ANGLE_PROMPT.format(view=view, tokens=tokens, desc=desc),
+                                           [reference_for_api(str(p), folder) for p in refs],
+                                           "9:16" if key == "toan-than" else "3:4")
+                out = dest if not judge else folder / f"goc-{key}-thu{attempt}.webp"
+                _wait_image(client, task, out, poll, timeout)
+                score = None if key in UNSCORED else _score(judge, crop_face, out)
+                if score is None:           # no judge or no face to judge (profile, far away): keep it
+                    best = (-1.0, out)
+                    break
+                if best is None or score > best[0]:
+                    best = (score, out)
+                if score >= faces.MATCH:
+                    break
+            assert best is not None
+            if best[1] != dest:
+                best[1].replace(dest)
+            for extra in folder.glob(f"goc-{key}-thu*.webp"):
+                extra.unlink(missing_ok=True)
+            angles[key] = {"view": key, "file": dest.name, **({"score": round(best[0], 3)} if best[0] >= 0 else {})}
             ordered = [angles[k] for k, *_ in ANGLES if k in angles]
             lib.update_character(cid, angles=ordered, sheet=angles.get("chinh-dien", ordered[0])["file"],
                                  sheet_progress=f"{i}/{len(wanted)}")
@@ -145,6 +197,43 @@ def make_angles(lib: Library, client: MuseClient, cid: str, views: list[str] | N
     except (ApiError, FactoryError, OSError, ValueError) as exc:
         lib.update_character(cid, sheet_status="failed", sheet_error=str(exc)[:300], sheet_progress="")
         raise FactoryError(f"Chưa tạo được ảnh nhiều góc: {exc}") from None
+
+
+def _score(qc: faces.Detector | None, refs: list[Path], image: Path) -> float | None:
+    if qc is None:
+        return None
+    try:
+        return faces.image_score(qc, refs, image)
+    except (OSError, ValueError):     # the checker failing must never block drawing
+        return None
+
+
+def analyze_character(lib: Library, qc: faces.Detector, cid: str, chosen: tuple[int, int] | None = None) -> dict:
+    """Find the character's face in its photos, cut clean crops, then score the existing angles
+    against them (no Muse call). Animals and objects come back with human=False, unchanged.
+    A face the user picked stays picked when the photos are analysed again."""
+    char = lib.character(cid)
+    folder = lib.char_dir(cid)
+    prev = char.get("analysis") or {}
+    if chosen is None and prev.get("picked") and prev.get("subject"):
+        chosen = (int(prev["subject"][0]), int(prev["subject"][1]))
+    if not qc.available():   # keep whatever was analysed before; the crops are still on disk
+        return lib.update_character(cid, analysis={**prev, "status": "offline", "human": bool(prev.get("human"))})
+    try:
+        analysis = faces.analyze(folder, list(char.get("photos") or []), qc, chosen)
+    except (OSError, ValueError) as exc:
+        analysis = {"status": "failed", "human": False, "error": str(exc)[:200], "crops": [], "photos": [],
+                    "candidates": [], "warnings": [], "subject": None, "checked": time.time()}
+    analysis["picked"] = chosen is not None and analysis.get("subject") == list(chosen)
+    angles = [dict(a) for a in char.get("angles") or []]
+    refs = faces.subject_refs(analysis, folder, "face")
+    for a in angles:
+        a.pop("score", None)
+        score = (_score(qc, refs, folder / a["file"])
+                 if refs and a["view"] not in UNSCORED and (folder / a["file"]).is_file() else None)
+        if score is not None:
+            a["score"] = round(score, 3)
+    return lib.update_character(cid, analysis=analysis, angles=angles)
 
 
 def _wait_image(client: MuseClient, task: str, dest: Path, poll: Callable[[float], object],

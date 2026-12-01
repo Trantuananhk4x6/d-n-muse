@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 import webbrowser
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,13 +33,13 @@ from .claude import ClaudeWriter
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
 from .errors import FactoryError, vi_reason
-from .characters import (ANGLES, add_photos, clear_voice, delete_image, make_angles, new_character, set_voice,
-                         voice_from_clip)
+from .characters import (ANGLES, add_photos, analyze_character, clear_voice, delete_image, face_refs, make_angles,
+                         new_character, set_voice, voice_from_clip, voice_ref)
 from . import identity, publish
 from . import likeness, qc
 from .ads import write_ads
 from .films import (CLIP_SECONDS, FULL_FILM, MAX_LONG_SECONDS, POST_DEFAULTS, Library, add_take, base_job,
-                    chosen_clip, clear_keyframe, drop_take, ensure_scene_ids, find_scene, long_parts, long_specs,
+                    chosen_clip, clear_keyframe, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
                     make_keyframes, new_film, pick_take, plan_beats, produce_film, scene_specs, film_plan,
                     style_text, FREE_RENDERS_PER_WEEK, MAX_EPISODES, MAX_SCENES, MB_PER_SCENE, SCENE_SECONDS)
 from .media import TRANSITIONS
@@ -49,12 +49,12 @@ from . import batch as batchlib
 from . import batch_ai
 from . import docs as docslib
 from .jsonfile import read_json, write_json
-from .media import probe
 from .samples import SampleLibrary, remake_specs
 from .runner import Runner, Slots, batch_dir, join_groups, write_report
 from .store import FAILED, Store
 from .heal import revivable
 from . import campaign as camp
+from . import remix as remixlib
 
 WEB_DIR = Path(__file__).parent / "web"
 JOBS_DIR = PROJECT_ROOT / "jobs"
@@ -94,6 +94,17 @@ def lan_addresses() -> list[str]:
         pass
     return [ip for ip in dict.fromkeys(ips) if not ip.startswith(("127.", "169.254.", "0."))]
 MAX_BODY = 40 * 1024 * 1024
+
+
+QUICK_CAST = 4            # characters per composer video
+
+
+@dataclass(frozen=True)
+class QuickCast:
+    first: str               # lock lines for the first clip (numbered after the user's attachments)
+    later: str               # lock lines for later parts of a long video ([图1] = previous frame)
+    files: tuple[str, ...]   # face photos, then voices
+    note: str                # names + looks for the beat planner
 
 
 @dataclass
@@ -254,6 +265,20 @@ class Studio:
             if char.get("sheet_status") == "working":
                 done = {a["view"] for a in char.get("angles") or []}
                 self.make_angles(char["id"], [k for k, *_ in ANGLES if k not in done] or None)
+        for r in remixlib.all_projects(self.s):  # remix work cut off by the restart
+            if r.get("status") == "analysing":
+                self._remix_analyse(r["id"])
+            elif r.get("status") == "planning":
+                self._remix_plan(r["id"])
+            elif r.get("status") in ("rendering", "assembling"):
+                self.start(remixlib.batch_name(r["id"]), JOBS_DIR)
+        for c in camp.all_campaigns(self.s):     # ad plans / pictures cut off by the restart
+            if c.get("plan_status") == "working":
+                self._plan_campaign(c["id"])
+            elif c.get("output") == "image":
+                stuck = [sh["key"] for sh in c.get("shots") or [] if sh.get("status") in ("queued", "working")]
+                if stuck:
+                    self._render_images(c["id"], stuck)
         store = Store(self.s.db_path)
         try:
             unfinished = [b for b in store.batches()
@@ -334,6 +359,8 @@ class Studio:
                     continue                 # assemble once the revived clips are in
                 if batch.startswith("phim-"):
                     self._produce(batch, say)
+                elif batch.startswith("dl-"):
+                    self._remix_assemble(batch.removeprefix("dl-"), store, say)
                 else:
                     join_groups(self.s, store, batch, say)
                 # jobs queued while we were joining (redo / take / render) would otherwise wait forever
@@ -469,8 +496,12 @@ class Studio:
         prompt = batchlib.to_muse_tokens(prompt)       # [Video 1] -> [视频1] etc.
         count = max(1, min(int(body.get("count") or 1), 8))
         stamp = time.strftime("%m%d-%H%M%S")
+        cast = self._quick_cast([str(c) for c in body.get("cast") or []], images, prompt)
         if duration > CLIP_SECONDS or source:   # documents: Muse reads them first (background)
-            return self._quick_long(prompt, aspect, duration, images, count, stamp, refs_dir, source)
+            return self._quick_long(prompt, aspect, duration, images, count, stamp, refs_dir, source, cast)
+        if cast:
+            prompt += "\n\n" + cast.first
+            images += cast.files
         specs = [JobSpec(job_id=f"{stamp}-{i + 1}" if count > 1 else stamp, prompt=prompt,
                          aspect=aspect, duration=duration, images=images,
                          extra="" if count == 1 else f"Phiên bản {i + 1}")
@@ -500,9 +531,67 @@ class Studio:
             meta[base] = {**meta.get(base, {}), **fields}
             write_json(self._long_path(), meta, indent=None)
 
+    def _quick_cast(self, cids: list[str], images: tuple[str, ...], prompt: str) -> QuickCast | None:
+        """Characters picked in the composer -> their face photos (and voice when someone speaks)
+        as extra references, plus lock lines. Numbered after the user's own attachments for the
+        first clip, and after the chained previous frame for the later parts of a long video."""
+        chars = []
+        for cid in dict.fromkeys(cids):
+            if not re.fullmatch(r"[0-9a-z]{1,40}", cid):
+                raise FactoryError("Nhân vật không hợp lệ")
+            try:
+                chars.append(self.lib.character(cid))
+            except (LookupError, OSError, ValueError):
+                raise FactoryError("Một nhân vật đã chọn không còn, hãy chọn lại") from None
+        if not chars:
+            return None
+        if len(chars) > QUICK_CAST:
+            raise FactoryError(f"Tối đa {QUICK_CAST} nhân vật cho một video")
+        kinds = [batchlib.KINDS.get(Path(p).suffix.lower(), "image") for p in images]
+        room = batchlib.MAX_REFS - len(images)
+        if room < len(chars):
+            raise FactoryError(f"Hết chỗ cho nhân vật: bỏ bớt ảnh, video đính kèm (tối đa {batchlib.MAX_REFS} tư liệu)")
+        per = 2 if room >= 2 * len(chars) else 1
+        talks = bool(re.search(r'["“”]', prompt))
+        faces: list[tuple[dict, list[str]]] = [(c, face_refs(self.lib, c, per)) for c in chars]
+        if any(not refs for _c, refs in faces):
+            raise FactoryError("Nhân vật chưa có ảnh, thêm ảnh ở trang Nhân vật")
+        left = room - sum(len(r) for _c, r in faces)
+        voices = {}
+        for c, _refs in faces:
+            if talks and left > 0 and (v := voice_ref(self.lib, c)):
+                voices[c["id"]] = v
+                left -= 1
+        files = tuple(p for _c, refs in faces for p in refs) + tuple(voices.values())
+
+        def lines(first_image: int, first_audio: int) -> str:
+            out, img, aud = [], first_image, first_audio
+            for c, refs in faces:
+                tokens = "".join(f"[图{img + k}]" for k in range(len(refs)))
+                img += len(refs)
+                desc = f" ({c['description'][:200]})" if c.get("description") else ""
+                out.append(f"KHOÁ NHÂN VẬT {c['name']}{desc}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật "
+                           f"(cùng loài, khung mặt, mắt, mũi, miệng, kiểu tóc/lông, màu da, tuổi, vóc dáng; không làm "
+                           f"đẹp, không trẻ hoá; con vật hay đồ vật thì giữ nguyên, không biến thành người). Từ {tokens} "
+                           f"chỉ lấy ngoại hình, bỏ qua nền ảnh. Gọi tên {c['name']} là nhân vật này.")
+                if c["id"] in voices:
+                    out.append(f"KHOÁ GIỌNG {c['name']}: giọng giống hệt giọng trong [音频{aud}] (âm sắc, cao độ, "
+                               f"tốc độ, vùng miền)" + (f"; {c['voice_desc']}" if c.get("voice_desc") else "") + ".")
+                    aud += 1
+                elif c.get("voice_desc"):
+                    out.append(f"GIỌNG {c['name']}: {c['voice_desc']}.")
+            return "\n".join(out)
+
+        first = lines(kinds.count("image") + 1, kinds.count("audio") + 1)
+        later = lines(2, 1)                  # later parts: [图1] is the previous part's last frame
+        names = ", ".join(c["name"] + (f" ({c['description'][:120]})" if c.get("description") else "") for c in chars)
+        return QuickCast(first, later, files, f"\nNhân vật có sẵn (giữ đúng tên): {names}.")
+
     def _quick_long(self, prompt: str, aspect: str, seconds: int, images: tuple[str, ...],
-                    count: int, stamp: str, refs_dir: Path, source: str = "") -> dict:
-        """source: text of attached documents, read by Muse only while planning the beats."""
+                    count: int, stamp: str, refs_dir: Path, source: str = "",
+                    cast: QuickCast | None = None) -> dict:
+        """source: text of attached documents, read by Muse only while planning the beats.
+        cast: picked characters, locked in every part (later parts carry their faces again)."""
         parts = len(long_parts(seconds))
         bases = [stamp if count == 1 else f"{stamp}-{i + 1}" for i in range(count)]
         for base in bases:
@@ -512,10 +601,15 @@ class Studio:
         def plan() -> None:
             for i, base in enumerate(bases):
                 try:
-                    beats = plan_beats(self.slow, prompt + source, parts, seconds)
-                    beats = [prompt if b == prompt + source else b for b in beats]  # chat failed: no doc dump
+                    idea = prompt + (cast.note if cast else "")
+                    beats = plan_beats(self.slow, idea + source, parts, seconds)
+                    beats = [prompt if b == idea + source else b for b in beats]  # chat failed: no doc dump
                     specs = long_specs(prompt, aspect, seconds, images, base, beats,
                                        extra="" if count == 1 else f"Phiên bản {i + 1}")
+                    if cast:
+                        specs = [replace(sp, prompt=f"{sp.prompt}\n{cast.first if sp.order == 1 else cast.later}",
+                                         images=sp.images + cast.files if sp.order == 1 else cast.files)
+                                 for sp in specs]
                     store = Store(self.s.db_path)
                     try:
                         store.sync(QUICK, specs)
@@ -625,12 +719,13 @@ class Studio:
 
     def batch_ideas(self, body: dict) -> dict:
         aspect, duration, brief = self._batch_shape(body)
-        return batch_ai.ideas(self.slow, list(body.get("units") or []), brief, aspect, duration)
+        return batch_ai.ideas(self.slow, list(body.get("units") or []), brief, aspect, duration,
+                              batchlib.list_media(self.s), batchlib.media_dir(self.s))
 
     def batch_polish(self, body: dict) -> dict:
         aspect, duration, brief = self._batch_shape(body)
         return batch_ai.polish(self.slow, list(body.get("rows") or []), batchlib.list_media(self.s),
-                               brief, aspect, duration)
+                               brief, aspect, duration, batchlib.media_dir(self.s))
 
     def upload_batch(self, body: dict) -> dict:
         name = re.sub(r"[^0-9A-Za-z._-]+", "-", str(body.get("name") or "")).strip("-.")
@@ -664,6 +759,141 @@ class Studio:
         if body.get("start", True):
             self.start(name, JOBS_DIR)
         return {"name": name, "total": len(specs), **counts}
+
+    # ---- remix ("Dựng từ video có sẵn") -----------------------------------------
+    def _remix_url(self, pid: str, name: str | None) -> str | None:
+        return _file_url(self.s, str(remixlib.folder(self.s, pid) / name)) if name else None
+
+    def remixes(self) -> dict:
+        items = []
+        for r in remixlib.all_projects(self.s):
+            frames = r.get("frames") or []
+            items.append({"id": r["id"], "title": r.get("title"), "status": r.get("status"),
+                          "seconds": r["source"]["seconds"], "created": r.get("created"),
+                          "cover": self._remix_url(r["id"], frames[len(frames) // 3]["file"]) if frames else None})
+        return {"items": items}
+
+    def remix(self, pid: str) -> dict:
+        r = remixlib.load(self.s, pid)
+        batch = remixlib.batch_name(pid)
+        store = Store(self.s.db_path)
+        try:
+            jobs = store.status_map(batch)
+            errors = {row.job_id: row.error or "" for row in store.rows(batch, FAILED)}
+        finally:
+            store.close()
+        media = batchlib.list_media(self.s)
+        folder = batchlib.media_dir(self.s)
+
+        def ref_view(ref: dict) -> dict:
+            item = media.get(ref["id"]) or {}
+            name = item.get("thumb") or (item.get("file") if item.get("kind") == "image" else None)
+            return {**ref, "thumb": _file_url(self.s, str(folder / name)) if name else None,
+                    "url": _file_url(self.s, str(folder / item["file"])) if item.get("file") else None,
+                    "missing": not item}
+        items = []
+        for it in r.get("items") or []:
+            view = {**it, "status": "ready" if it["kind"] == "asset" else "draft", "url": None, "error": None}
+            if it["kind"] == "ai" and it["key"] in jobs:
+                status, output = jobs[it["key"]]
+                view["status"] = {"pending": "queued", "running": "working"}.get(status, status)
+                view["url"] = _file_url(self.s, output) if output and status == "done" else None
+                view["error"] = vi_reason(errors[it["key"]]) if it["key"] in errors else None
+            items.append(view)
+        size = remixlib.out_size(r)
+        return {**r, "items": items, "refs": [ref_view(x) for x in r.get("refs") or []],
+                "preview_url": self._remix_url(pid, "preview.mp4") if r.get("frames") else None,
+                "final_url": self._remix_url(pid, r.get("final")),
+                "frames": [{"t": f["t"], "url": self._remix_url(pid, f["file"])} for f in r.get("frames") or []],
+                "out": {"width": size[0], "height": size[1], "fps": remixlib.out_fps(r)},
+                "error": _show_error(r.get("error")),
+                "writer": "claude" if self.claude.ready() else "muse",
+                "running": self.running(batch)}
+
+    def remix_upload(self, filename: str, stream, size: int) -> dict:
+        r = remixlib.save_source(self.s, filename, stream, size)
+        self._remix_analyse(r["id"])
+        return self.remix(r["id"])
+
+    def _remix_analyse(self, pid: str) -> None:
+        self._chore(f"remixan-{pid}", lambda: remixlib.analyse(self.s, pid))
+
+    def _remix_plan(self, pid: str) -> None:
+        remixlib.update(self.s, pid, status="planning", step="AI đang xem video và lên kế hoạch", error=None, note=None)
+
+        def run() -> None:
+            r = remixlib.load(self.s, pid)
+            title = ""
+            try:
+                items, title = remixlib.plan(self.s, self.slow, r)
+                note = None
+            except Exception as exc:  # writer down or unusable answer: still give an editable plan
+                items = remixlib.fallback_plan(r)
+                note = f"AI chưa lên được kế hoạch ({vi_reason(str(exc))}), đã rải sẵn cảnh chèn cơ bản để bạn sửa."
+            changes: dict = {"items": items, "status": "planned", "step": "", "note": note}
+            if title and not r.get("title_set"):
+                changes["title"] = title
+            remixlib.update(self.s, pid, **changes)
+        self._chore(f"remixplan-{pid}", run)
+
+    def remix_action(self, pid: str, verb: str, body: dict) -> dict:
+        r = remixlib.load(self.s, pid)
+        batch = remixlib.batch_name(pid)
+        if verb == "delete":
+            self.stop(batch)
+            remixlib.delete(self.s, pid)
+            return {"ok": True}
+        if r.get("status") == "analysing":
+            raise FactoryError("Đang đọc video gốc, chờ một chút")
+        changes = remixlib.clean_brief(self.s, body)
+        if changes:
+            r = remixlib.update(self.s, pid, **changes)
+        if "items" in body:
+            r = remixlib.update(self.s, pid, items=remixlib.clean_items(r, body.get("items")))
+        if verb == "save":
+            return self.remix(pid)
+        if verb == "plan":
+            self._remix_plan(pid)
+            return self.remix(pid)
+        if verb == "render":
+            specs = remixlib.video_specs(self.s, r)
+            if not r.get("items"):
+                raise FactoryError("Chưa có cảnh chèn nào. Bấm AI lên kế hoạch hoặc thêm cảnh.")
+            store = Store(self.s.db_path)
+            try:
+                store.prune(batch, {sp.job_id for sp in specs})
+                store.sync(batch, specs)
+                keys = {str(k) for k in body.get("redo") or []}
+                for sp in specs:
+                    if sp.job_id in keys:           # "Dựng lại" on one cutaway
+                        store.redo(batch, sp)
+                store.reset_failed(batch)
+            finally:
+                store.close()
+            for sp in specs:
+                self.revived.pop((batch, sp.job_id), None)
+            remixlib.update(self.s, pid, status="rendering", step="Muse đang dựng cảnh minh hoạ", error=None, note=None)
+            self.start(batch, JOBS_DIR)
+            return self.remix(pid)
+        raise LookupError(verb)
+
+    def _remix_assemble(self, pid: str, store: Store, say: Callable[[str], None]) -> None:
+        try:
+            r = remixlib.load(self.s, pid)
+        except LookupError:
+            return
+        batch = remixlib.batch_name(pid)
+        if store.counts(batch)["pending"] or r.get("status") not in ("rendering", "assembling"):
+            return
+        clips = {job: Path(out) for job, (status, out) in store.status_map(batch).items()
+                 if status == "done" and out}
+        remixlib.update(self.s, pid, status="assembling", step="Bắt đầu ghép")
+        try:
+            remixlib.assemble(self.s, pid, clips, lambda m: remixlib.update(self.s, pid, step=m))
+            say("✓ Đã ghép video hoàn chỉnh")
+        except Exception as exc:  # shown on the project with a retry button
+            remixlib.update(self.s, pid, status="failed", step="", error=str(exc)[:300])
+            say(f"✗ Ghép lỗi: {exc}")
 
     # ---- ad studio ("Quảng cáo") ----------------------------------------------
     def campaign_options(self) -> dict:
@@ -757,7 +987,9 @@ class Studio:
             self._plan_campaign(cid)
             return self.campaign(cid)
         if verb == "save":
-            camp.update(self.s, cid, shots=camp.clean_shots(c, body.get("shots")))
+            c = camp.update(self.s, cid, shots=camp.clean_shots(c, body.get("shots")))
+            if camp.retitle(self.s, c):          # edited headlines are printed again, no new picture
+                camp.save(self.s, c)
             return self.campaign(cid)
         if verb == "render":
             if "shots" in body:
@@ -900,10 +1132,18 @@ class Studio:
         folder = self.lib.char_dir(c["id"])
         labels = {k: label for k, label, _ in ANGLES}
         url = lambda n: self._media_url(folder / n) if n else None  # noqa: E731
+        analysis = c.get("analysis") or {}
+        crops = [x for x in analysis.get("crops") or [] if (folder / x["file"]).is_file()] if analysis.get("human") else []
         return {**c, "photo_urls": [url(n) for n in c.get("photos") or []],
                 "images": [{"name": a["file"], "label": labels.get(a["view"], a["view"]), "url": url(a["file"]),
-                            "angle": True} for a in c.get("angles") or []]
+                            "angle": True, "score": a.get("score")} for a in c.get("angles") or []]
+                + [{"name": x["file"], "label": "Mặt (cắt)" if x["kind"] == "face" else "Ngang vai (cắt)",
+                    "url": url(x["file"]), "crop": True} for x in crops]
                 + [{"name": n, "label": "Ảnh gốc", "url": url(n), "angle": False} for n in c.get("photos") or []],
+                "face": {"status": analysis.get("status") or "", "human": bool(analysis.get("human")),
+                         "warnings": analysis.get("warnings") or [], "picked": bool(analysis.get("picked")),
+                         "candidates": [{**x, "url": url(x["file"])} for x in analysis.get("candidates") or []
+                                        if (folder / x["file"]).is_file()]},
                 "sheet_url": url(c.get("sheet")) or (url(c["photos"][0]) if c.get("photos") else None),
                 "sheet_error": _show_error(c.get("sheet_error")),
                 "voice_url": url(c.get("voice")), "busy": c.get("sheet_status") == "working"}
@@ -921,13 +1161,27 @@ class Studio:
         if body.get("voice"):
             set_voice(self.lib, char["id"], *_decode_audio(body["voice"]))
         if body.get("angles", True):
-            self.make_angles(char["id"])
+            self.make_angles(char["id"])          # analyses the face first, in the background
+        else:
+            self._analyze(char["id"])
         return self._char_view(self.lib.character(char["id"]))
+
+    def _keyframe_score(self, film: dict, scene: dict, image: Path) -> float | None:
+        return likeness.image_people_score(self.lib, self.faceqc, film, scene, image)
+
+    def _analyze(self, cid: str, chosen: tuple[int, int] | None = None) -> dict:
+        """Face analysis + crops (seconds, local faceqc, no Muse call)."""
+        return analyze_character(self.lib, self.faceqc, cid, chosen)
 
     def make_angles(self, cid: str, views: list[str] | None = None) -> dict:
         self.lib.character(cid)
         self.lib.update_character(cid, sheet_status="working", sheet_error=None)
-        self._chore(f"angles-{cid}", lambda: make_angles(self.lib, self.slow, cid, views),
+
+        def run() -> None:
+            if not (self.lib.character(cid).get("analysis") or {}).get("status") == "done":
+                self._analyze(cid)
+            make_angles(self.lib, self.slow, cid, views, qc=self.faceqc)
+        self._chore(f"angles-{cid}", run,
                     waiting=lambda msg: self.lib.update_character(cid, sheet_status="working", sheet_error=None,
                                                                   sheet_progress=msg))
         return {"ok": True}
@@ -945,8 +1199,15 @@ class Studio:
             self.lib.update_character(cid, **changes)
         elif verb == "photos":
             add_photos(self.lib, cid, [_decode_image(u) for u in (body.get("photos") or [])[:8]])
+            self._analyze(cid)
         elif verb == "image-delete":
-            delete_image(self.lib, cid, str(body.get("name") or ""))
+            name = str(body.get("name") or "")
+            delete_image(self.lib, cid, name)
+            if name.startswith("photo"):
+                self._analyze(cid)
+        elif verb == "analyze":   # optional {"photo": i, "face": k}: the user says which face is the character
+            chosen = (int(body["photo"]), int(body["face"])) if "photo" in body and "face" in body else None
+            self._analyze(cid, chosen)
         elif verb == "voice":
             if body.get("clear"):
                 clear_voice(self.lib, cid)
@@ -1227,7 +1488,7 @@ class Studio:
         if verb == "keyframes":
             ids = [i for i in body.get("scenes") or [] if isinstance(i, str)] or None
             self.lib.update_film(fid, keyframe_status="Đang vẽ phân cảnh")
-            self._chore(f"keyframes-{fid}", lambda: make_keyframes(self.lib, self.slow, fid, ids),
+            self._chore(f"keyframes-{fid}", lambda: make_keyframes(self.lib, self.slow, fid, ids, score=self._keyframe_score),
                         waiting=lambda msg: self.lib.update_film(fid, keyframe_status=f"Đang chờ: {msg}"))
             return {"ok": True}
         if verb == "scene":
@@ -1276,10 +1537,43 @@ class Studio:
         log = self.logs.setdefault(batch, deque(maxlen=200))
         return lambda msg: log.append(f"{time.strftime('%H:%M:%S')} {msg}")
 
+    KEYFRAME_WORKERS = 2   # face-lock stills drawn at once before a film renders
+
     def render_film(self, fid: str) -> dict:
         film = self._migrate(self.lib.film(fid))
         if film.get("script_status") == "writing":
             raise FactoryError("Muse đang viết kịch bản, chờ xong rồi dựng")
+        batch = Library.batch_name(fid)
+        store = Store(self.s.db_path)
+        try:
+            done = {j for j, (st, _o) in store.status_map(batch).items() if st == "done"}
+        finally:
+            store.close()
+        todo = keyframe_todo(self.lib, ensure_scene_ids(self.lib, film), done)
+        if todo:   # khoá mặt: every new shot with people starts from a face-checked still
+            self.lib.update_film(fid, keyframe_status=f"Khoá mặt: đang vẽ khung mở đầu 0/{len(todo)}")
+            self._chore(f"keyframes-{fid}", lambda: self._face_lock(fid, todo), done=lambda: self._render_now(fid))
+            return {"batch": batch, "scenes": 0, "keyframes": len(todo)}
+        return self._render_now(fid)
+
+    def _face_lock(self, fid: str, todo: list[str]) -> None:
+        """Draw the missing first frames in parallel; a scene whose still fails renders without one."""
+        count = [0]
+
+        def one(sid: str) -> None:
+            try:
+                make_keyframes(self.lib, self.slow, fid, [sid], score=self._keyframe_score)
+            except (ApiError, FactoryError, OSError, ValueError):
+                pass
+            with self.lock:
+                count[0] += 1
+            self.lib.update_film(fid, keyframe_status=f"Khoá mặt: đang vẽ khung mở đầu {count[0]}/{len(todo)}")
+        with ThreadPoolExecutor(self.KEYFRAME_WORKERS) as pool:
+            list(pool.map(one, todo))
+        self.lib.update_film(fid, keyframe_status="")
+
+    def _render_now(self, fid: str) -> dict:
+        film = self._migrate(self.lib.film(fid))
         specs = scene_specs(self.lib, film, self.samples)
         batch = Library.batch_name(fid)
         store = Store(self.s.db_path)
@@ -1324,7 +1618,7 @@ class Studio:
             self._chore(f"produce-{fid}", lambda: self._produce(batch, self._say(batch)))
             return {"ok": True}
         if action == "keyframe":
-            self._chore(f"keyframes-{fid}", lambda: make_keyframes(self.lib, self.slow, fid, [sid]))
+            self._chore(f"keyframes-{fid}", lambda: make_keyframes(self.lib, self.slow, fid, [sid], score=self._keyframe_score))
             return {"ok": True}
         if action == "clear-keyframe":
             clear_keyframe(self.lib, fid, sid)
@@ -1657,6 +1951,7 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 "/api/samples": studio.sample_folders,
                 "/api/media": studio.media,
                 "/api/campaigns": studio.campaigns,
+                "/api/remix": studio.remixes,
             }
             if path in routes:
                 return self._guard(lambda: self._json(200, routes[path]()))
@@ -1666,6 +1961,9 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
             m = re.match(r"^/api/films/([0-9a-z]+)$", path)
             if m:
                 return self._guard(lambda: self._json(200, studio.film(m.group(1))))
+            m = re.match(r"^/api/remix/([0-9a-f]{10})$", path)
+            if m:
+                return self._guard(lambda: self._json(200, studio.remix(m.group(1))))
             m = re.match(r"^/api/campaigns/([0-9a-f]{10})$", path)
             if m:
                 return self._guard(lambda: self._json(200, studio.campaign(m.group(1))))
@@ -1694,6 +1992,10 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["tai-lieu.txt"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
                 return self._guard(lambda: self._json(200, studio.read_doc(name, self.rfile, size)))
+            if path == "/api/remix":  # raw source video body, streamed to disk
+                name = (parse_qs(urlparse(self.path).query).get("name") or ["video.mp4"])[0]
+                size = int(self.headers.get("Content-Length") or 0)
+                return self._guard(lambda: self._json(200, studio.remix_upload(name, self.rfile, size)))
             if path == "/api/media":  # raw media body for the batch tray, streamed to disk
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["file"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
@@ -1751,6 +2053,9 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 m = re.match(r"^/api/characters/([0-9a-z]+)/([a-z-]+)$", path)
                 if m:
                     return self._json(200, studio.character_action(m.group(1), m.group(2), self._body()))
+                m = re.match(r"^/api/remix/([0-9a-f]{10})/(save|plan|render|delete)$", path)
+                if m:
+                    return self._json(200, studio.remix_action(m.group(1), m.group(2), self._body()))
                 if path == "/api/campaigns":
                     return self._json(200, studio.add_campaign(self._body()))
                 m = re.match(r"^/api/campaigns/([0-9a-f]{10})/(plan|save|render|delete)$", path)
@@ -1831,6 +2136,14 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
     return Handler
 
 
+class StudioServer(ThreadingHTTPServer):
+    """A page load fires ~15 parallel requests (modules, styles, fonts, API polls) and phones on the
+    wifi add more. Python's default listen backlog of 5 made Windows refuse some of them, a refused
+    ES module stops the whole app, and the page sat on "Đang kết nối"."""
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def serve(settings: Settings, port: int = 18620, open_browser: bool = True, lan: bool = False) -> None:
     if not settings.api_key:
         raise FactoryError("Chưa có MUSE2API_KEY trong .env — chạy start.bat trước")
@@ -1839,8 +2152,7 @@ def serve(settings: Settings, port: int = 18620, open_browser: bool = True, lan:
     if resumed:
         print(f"Chạy tiếp {len(resumed)} lô dở dang: {', '.join(resumed)}", flush=True)
     key = lan_key(settings) if lan else None
-    httpd = ThreadingHTTPServer(("0.0.0.0" if lan else "127.0.0.1", port), make_handler(studio, key))
-    httpd.daemon_threads = True
+    httpd = StudioServer(("0.0.0.0" if lan else "127.0.0.1", port), make_handler(studio, key))
     url = f"http://127.0.0.1:{port}/"
     print(f"Muse Studio: {url}  (Ctrl+C để tắt)", flush=True)
     if lan:
