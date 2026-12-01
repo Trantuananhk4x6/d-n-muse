@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from muse_factory.client import MuseClient
 from muse_factory.config import Settings
@@ -76,6 +78,50 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue((self.settings.output_dir / "b" / "clips" / f"{job}.mp4").is_file())
         report = write_report(self.settings, self.store, "b").read_text(encoding="utf-8-sig")
         self.assertIn("REFUSE this", report)
+
+    def test_drifted_clip_is_not_chained_from(self) -> None:
+        """A previous clip flagged by chain_ok (faces drifted) hands no last frame on: the
+        next scene drops the continuity sentence and starts from the character photos."""
+        specs = [spec("a", "cảnh 1"),
+                 spec("b", "⟦[图1] nối tiếp.⟧ [图2] là Lan. cảnh 2", after="a", chain=True,
+                      images=(str(Path(self.tmp.name) / "lan.jpg"),))]
+        (Path(self.tmp.name) / "lan.jpg").write_bytes(b"\xff\xd8jpeg")
+        seen: list[Path] = []
+
+        def drifted(clip: Path) -> bool:
+            seen.append(clip)
+            return False
+        s = replace(self.settings, max_inflight=4)
+        with FakeMuse() as fake, mock.patch("muse_factory.runner.last_frame") as frame:
+            s = replace(s, server=fake.url)
+            self.store.sync("b", specs)
+            out = Runner(s, MuseClient(s.server, s.api_key), self.store, "b", refs_dir=Path(self.tmp.name),
+                         log=self.logs.append, verify=ok_video, clock=self.time.clock, sleep=self.time.sleep,
+                         chain_ok=drifted).run()
+            created = fake.created
+        self.assertEqual(out.counts["done"], 2)
+        frame.assert_not_called()
+        self.assertEqual([p.name for p in seen], ["a.mp4"])
+        self.assertEqual(created[1]["prompt"], "[图1] là Lan. cảnh 2")
+        self.assertEqual(len(created[1]["images"]), 1)      # only the character photo
+        self.assertTrue(any("lệch mặt" in m for m in self.logs))
+
+    def test_rerendered_previous_clip_refreshes_cached_frame(self) -> None:
+        """A cached last frame older than the previous clip (re-rendered since) is extracted again."""
+        specs = [spec("a", "cảnh 1"), spec("b", "⟦[图1] nối tiếp.⟧ cảnh 2", after="a", chain=True)]
+        frames = self.settings.output_dir / "b" / "frames"
+        frames.mkdir(parents=True)
+        stale = frames / "a.jpg"
+        stale.write_bytes(b"\xff\xd8old")
+        os.utime(stale, (1, 1))                              # far older than any new clip
+
+        def fresh(_clip: Path, dest: Path) -> Path:
+            dest.write_bytes(b"\xff\xd8new")
+            return dest
+        with FakeMuse() as fake, mock.patch("muse_factory.runner.last_frame", side_effect=fresh) as frame:
+            self.run_batch(fake, specs, max_inflight=4)
+        frame.assert_called_once()
+        self.assertEqual(stale.read_bytes(), b"\xff\xd8new")
 
     def test_refused_prompt_is_softened_and_rendered(self) -> None:
         specs = [spec("s", "⟦[图1] là khung cuối⟧ SHY Vũ Lâm ôm chặt Hữu Tiến [音频1]")]

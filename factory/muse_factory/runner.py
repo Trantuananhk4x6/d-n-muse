@@ -41,7 +41,7 @@ def continuity_prompt(prompt: str, has_frame: bool) -> str:
         return prompt
     if has_frame:
         return _CONTINUITY.sub(lambda m: m.group(1), prompt)
-    text = _CONTINUITY.sub("", prompt).replace("  ", " ")
+    text = _CONTINUITY.sub("", prompt).replace("  ", " ").strip()
     return _REF_TOKEN.sub(lambda m: f"[图{max(1, int(m.group(1)) - 1)}]", text)
 
 
@@ -77,8 +77,10 @@ class Runner:
                  sleep: Callable[[float], None] = time.sleep,
                  slots: Slots | None = None,
                  should_stop: Callable[[], bool] = lambda: False,
-                 hold: Callable[[], bool] = lambda: False):
+                 hold: Callable[[], bool] = lambda: False,
+                 chain_ok: Callable[[Path], bool] = lambda clip: True):
         self.s = settings
+        self.chain_ok = chain_ok  # False for a clip whose faces drifted: don't hand its last frame on
         self.hold = hold  # True while a script/image job needs the Muse account: submit nothing new
         self.client = client
         self.store = store
@@ -156,10 +158,14 @@ class Runner:
         try:
             refs = list(row.spec.images)
             has_frame = bool(row.spec.chain and dep_output and Path(dep_output).is_file())
+            if has_frame and not self.chain_ok(Path(dep_output)):  # type: ignore[arg-type]
+                has_frame = False  # start fresh from the character photos, not from a drifted face
+                self.log(f"↺ {row.job_id}: cảnh trước lệch mặt, bắt đầu lại từ ảnh nhân vật")
             if has_frame:
+                clip = Path(dep_output)  # type: ignore[arg-type]
                 frame = self.clips_dir.parent / "frames" / f"{row.spec.after}.jpg"
-                if not frame.is_file():
-                    last_frame(Path(dep_output), frame)  # type: ignore[arg-type]
+                if not frame.is_file() or frame.stat().st_mtime < clip.stat().st_mtime:
+                    last_frame(clip, frame)  # the previous scene may have been re-rendered since
                 refs.insert(0, str(frame))
             payload["prompt"] = continuity_prompt(self._prompt(row), has_frame)
             if refs:
