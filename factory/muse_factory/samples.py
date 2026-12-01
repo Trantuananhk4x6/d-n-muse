@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import kinds
 from .errors import FactoryError
 from .jsonfile import read_json, write_json
 from .jobs import JobSpec
@@ -263,9 +264,9 @@ class SampleLibrary:
 NO_COPY = ("Không chèn chữ, phụ đề hay logo; không sao chép chữ, logo hay hình mờ của video mẫu.")
 
 
-def remake_specs(lib: SampleLibrary, fid: str, sid: str, faces: list[tuple[str, str, str]],
+def remake_specs(lib: SampleLibrary, fid: str, sid: str, faces: list[tuple[str, ...]],
                  instruction: str, keep_dialogue: bool, chain: bool) -> list[JobSpec]:
-    """One JobSpec per segment. faces: (name, description, face image path)."""
+    """One JobSpec per segment. faces: (name, description, face image path[, kind])."""
     sample = lib.sample(fid, sid)
     if sample.get("status") != "ready" or not sample.get("segments"):
         raise FactoryError("Video mẫu chưa phân tích xong")
@@ -286,8 +287,13 @@ def remake_specs(lib: SampleLibrary, fid: str, sid: str, faces: list[tuple[str, 
             lines.append(f"THAY ĐỔI: {instruction.strip()}")
         images = []
         first = 2 if linked else 1
-        for name, desc, path in faces[:3]:
+        for name, desc, path, *rest in faces[:3]:
             images.append(path)
+            kind = kinds.guess(name, desc, rest[0] if rest else "")
+            if kind != kinds.HUMAN:
+                tok = f"[图{first + len(images) - 1}]"
+                lines.append(kinds.lock_line(kind, name, tok, desc, kinds.scope_line(kind, tok)))
+                continue
             look = f" ({desc})" if desc else ""
             lines.append(f"KHOÁ NHÂN VẬT {name}{look}: giống hệt chủ thể trong [图{first + len(images) - 1}] "
                          f"(cùng loài, gương mặt, màu sắc; con vật hay đồ vật thì giữ nguyên, không biến thành "

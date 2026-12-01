@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import kinds
 from .batch import list_media, media_dir
 from .characters import face_refs
 from .client import ApiError, MuseClient, reference_for_api
@@ -239,6 +240,8 @@ def clean_brief(body: dict, s: Settings, lib: Library) -> dict:
         if source == "char" and not note:
             note = str(char.get("description") or "")[:300]
         refs.append({"tag": tag, "role": role, "source": source, "id": rid, "name": name, "note": note})
+        if role == "character" and kinds.normalize(r.get("subject")):
+            refs[-1]["subject"] = kinds.normalize(r.get("subject"))   # user said: person / animal / object
     if len({r["tag"] for r in refs}) != len(refs):
         raise FactoryError("Hai tham chiếu trùng mã")
     if len(refs) > 20:
@@ -277,6 +280,19 @@ def ref_files(s: Settings, lib: Library, ref: dict) -> list[str]:
     except LookupError:
         return []
     return face_refs(lib, char, FACES_PER_CHARACTER)
+
+
+def ref_kind(lib: Library | None, ref: dict) -> str:
+    """Person, animal or object for a character (NV) reference: the library character's kind,
+    else guessed from the name and notes the user gave the upload ("Mèo Mun", "con mèo")."""
+    if kinds.normalize(ref.get("subject")):
+        return kinds.normalize(ref.get("subject"))
+    if lib is not None and ref.get("source") == "char":
+        try:
+            return kinds.of(lib.character(ref["id"]))
+        except LookupError:
+            pass
+    return kinds.guess(ref.get("name") or "", ref.get("note") or "")
 
 
 def _thumb(src: Path, cache: Path) -> bytes | None:
@@ -327,6 +343,10 @@ def plan_request(c: dict, shown: list[str]) -> str:
         for r in c["refs"]:
             role = {"character": "character (keep the exact face)", "product": "product (keep exact shape, "
                     "colours, logo and label)", "place": "location"}[r["role"]]
+            if r["role"] == "character" and (k := ref_kind(None, r)) != kinds.HUMAN:
+                role = ("animal character, NOT a person (keep the exact species, breed, fur colours and markings; "
+                        "it moves and behaves like a real animal, never humanised)" if k == kinds.ANIMAL else
+                        "object character, NOT a person (keep exact shape, colours, material; no face or limbs)")
             lines.append(f"- {r['tag']}: {role}" + (f", name: {r['name']}" if r["name"] else "")
                          + (f", notes: {r['note']}" if r["note"] else ""))
         lines.append("Use the references that fit each shot; products should appear in most product shots, "
@@ -444,7 +464,14 @@ def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, li
         tok = "".join(f"[图{n}]" for n in range(start, start + len(paths)))
         label = ref["name"] or {"character": "nhân vật", "product": "sản phẩm", "place": "bối cảnh"}[ref["role"]]
         tokens[tag] = f"{label} {tok}"
-        if ref["role"] == "character":
+        kind = ref_kind(lib, ref) if ref["role"] == "character" else ""
+        if kind == kinds.ANIMAL:
+            locks.append(f"{label} là con vật (không phải người), đúng loài, giống, màu lông, hoa văn như {tok}, "
+                         f"cử động như con vật thật, không mặc đồ, không đứng hai chân như người")
+        elif kind == kinds.OBJECT:
+            locks.append(f"{label} là đồ vật (không phải người), giữ đúng hình dáng, màu, chất liệu như {tok}, "
+                         f"không mọc tay chân hay mặt")
+        elif ref["role"] == "character":
             locks.append(f"{label} giữ đúng gương mặt, kiểu tóc, vóc dáng như {tok}")
         elif ref["role"] == "product":
             locks.append(f"{label} giữ đúng hình dáng, màu sắc, logo và chữ trên bao bì như {tok}")

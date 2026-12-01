@@ -19,6 +19,8 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `Runner` thread per batch sharing `Slots`; `mf studio --lan` (studio-lan.bat) binds 0.0.0.0: wifi guests
   need `/?key=<output/lan-key.txt>` once (cookie `studio_key`), loopback keeps the Host check; front end in `web/` (vanilla JS, Vietnamese copy, Be Vietnam Pro)
 - `library.py` JSON store for characters/films (output/characters, output/films), `new_id`
+- `kinds.py` character kind nguoi|con-vat|do-vat (`guess` from name/description, `of`): animals/objects get their own
+  lock/angle/portrait prompts, no human ANATOMY/REAL_SKIN, skipped by likeness; char `kind`, identity entry `kind`
 - `characters.py` faces -> 8 angles via Muse images (`make_angles(qc=)` redraws an angle until faceqc scores it
   as the same person, `ANGLE_TRIES`, angle `score`), `analyze_character` -> `faces.analyze` (faceqc /detect + /crop:
   subject = face recurring across photos or user pick, crops `mat-N`/`vai-N`, candidates, warnings; no human face ->
@@ -102,10 +104,12 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Never charge an attempt for quota waits, server-down or lost tasks; never re-render a `done` job
   unless its `spec_hash` changed. Add a test in `test_runner.py` for any new state transition.
 - New upstream error text → add pattern to `errors.py` + a case in `test_jobs.ClassifyTest`.
+- UI changes: follow the `studio-check` skill (sandboxed Studio preview, never the real muse2api port).
 - Run tests before saying done: `PYTHONPATH="factory;factory/tests" python -m unittest discover -s factory/tests`
 
 ## Token budget
-- Use CodeGraph (`codegraph_explore`) first; this repo is indexed. Don't Read whole upstream files
+- Use CodeGraph (`codegraph_explore` MCP tool, or `codegraph explore "<query>"` in the shell) first; this repo is
+  indexed (`.codegraph/`, auto-syncs; run `codegraph init --yes` once in a new worktree). Don't Read whole upstream files
   (`backend/muse2api/app.py` is 3k lines, `engine.py` 2k) — grep the function you need.
 - Never read `output/`, `backend/data/`, `*.mp4`, `factory.db`, `run.log` in full; use `mf status <batch>`
   or `tail` the log.

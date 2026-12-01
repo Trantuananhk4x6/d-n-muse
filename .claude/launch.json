@@ -1,0 +1,14 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "studio-preview",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "muse_factory", "studio", "--port", "18621", "--no-browser"],
+      "env": { "PYTHONPATH": "factory", "PYTHONUTF8": "1", "MUSE2API_KEY": "preview-only",
+               "MUSE_FACTORY_SERVER": "http://127.0.0.1:9" },
+      "port": 18621,
+      "url": "http://127.0.0.1:18621"
+    }
+  ]
+}

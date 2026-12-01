@@ -542,6 +542,8 @@
         <span>Làm theo từng cảnh mẫu: cảnh 1 quay giống đoạn mẫu 1, cảnh 2 giống đoạn 2… (góc máy, chuyển động, nhịp)</span></label>
       <label class="check"><input type="checkbox" name="chain" checked>
         <span>Liền mạch: cảnh sau bắt đầu từ khung cuối cảnh trước (chậm hơn, mượt hơn)</span></label>
+      <label class="check sub-check"><input type="checkbox" name="chain_tail" checked>
+        <span>Gửi kèm 2,5 giây cuối cảnh trước cho Muse để chuyển động nối tiếp, đỡ giật khi chuyển cảnh</span></label>
       <label class="check"><input type="checkbox" name="auto_render" checked>
         <span>Tự dựng video ngay khi viết xong kịch bản</span></label>
       <div class="form-actions">
@@ -558,18 +560,25 @@
       <label class="face-drop">
         <input type="file" id="face-input" accept="image/*" multiple hidden>
         <span class="face-slots" id="face-slots"></span>
-        <strong>Thêm 1-8 ảnh gương mặt</strong>
-        <span>Bấm để chọn, kéo ảnh vào đây hoặc dán (Ctrl+V). Rõ mặt, đủ sáng, nhiều góc càng tốt.</span>
+        <strong>Thêm 1-8 ảnh nhân vật</strong>
+        <span>Người, con vật hay đồ vật đều được. Bấm để chọn, kéo ảnh vào đây hoặc dán (Ctrl+V). Rõ mặt, đủ sáng, nhiều góc càng tốt.</span>
       </label>
-      <label class="field"><span>Tên</span><input name="name" required maxlength="40" placeholder="Lan"></label>
-      <label class="field"><span>Ngoại hình, trang phục</span>
+      <label class="field"><span>Tên</span><input name="name" required maxlength="40" placeholder="Lan, Mèo Mun, Ấm Trà"></label>
+      <label class="field"><span>Nhân vật là</span>
+        <select name="kind">
+          <option value="">Tự nhận theo tên và mô tả</option>
+          <option value="nguoi">Người</option>
+          <option value="con-vat">Con vật (mèo, chó…), không biến thành người</option>
+          <option value="do-vat">Đồ vật (ấm trà, xe…), không mọc tay chân</option>
+        </select><small class="kind-hint" id="char-kind-hint" aria-live="polite"></small></label>
+      <label class="field"><span>Ngoại hình, trang phục (con vật: loài, giống, màu lông)</span>
         <textarea name="description" rows="2" maxlength="400" placeholder="25 tuổi, tóc ngang vai, áo sơ mi trắng"></textarea></label>
       <label class="field"><span>Giọng nói</span>
         <input name="voice_desc" maxlength="200" placeholder="Giọng nữ trầm ấm, miền Bắc, nói chậm"></label>
       <label class="field"><span>Giọng mẫu (tuỳ chọn, 5-20 giây)</span>
         <input type="file" name="voice" id="voice-input" accept="audio/*" class="file-input"></label>
       <label class="check"><input type="checkbox" name="consent" required>
-        <span>Đây là tôi, hoặc người trong ảnh đã đồng ý cho tôi dùng gương mặt.</span></label>
+        <span>Đây là tôi, thú cưng hay đồ của tôi, hoặc người trong ảnh đã đồng ý cho tôi dùng gương mặt.</span></label>
       <div class="form-actions">
         <button type="button" class="btn ghost" data-close>Huỷ</button>
         <button type="submit" class="btn primary glow">Tạo nhân vật</button>

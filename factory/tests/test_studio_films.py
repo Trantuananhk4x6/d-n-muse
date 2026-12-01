@@ -104,6 +104,22 @@ class StudioFilmsTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in listing["characters"]], ["Lan Anh"])
         self.assertEqual(len(listing["angles"]), len(ANGLES))
 
+    def test_character_kind_guess_save_and_stale_angles(self) -> None:
+        code, hint = self.call("/api/kind-guess", {"name": "Mèo Mun", "description": ""})
+        self.assertEqual((code, hint["kind"], hint["label"]), (200, "con-vat", "Con vật"))
+        code, char = self.call("/api/characters", {"name": "Mun", "description": "con mèo đen", "photos": [PNG],
+                                                   "consent": True, "angles": False})
+        self.assertEqual((code, char["kind"], char["angles_stale"]), (200, "con-vat", False))
+        cid = char["id"]
+        # angles drawn by the old human-only prompt are flagged until redrawn for the right kind
+        self.lib.update_character(cid, angles=[{"view": "chinh-dien", "file": "photo1.png"}])
+        self.assertTrue(self.call("/api/characters")[1]["characters"][0]["angles_stale"])
+        self.lib.update_character(cid, angles_kind="con-vat")
+        self.assertFalse(self.call("/api/characters")[1]["characters"][0]["angles_stale"])
+        code, saved = self.call(f"/api/characters/{cid}/save", {"kind": "do-vat"})
+        self.assertEqual((saved["kind"], saved["angles_stale"]), ("do-vat", True))
+        self.assertEqual(self.call(f"/api/characters/{cid}/save", {"kind": "rồng"})[1]["kind"], "do-vat")
+
     def test_character_in_a_film_cannot_be_deleted(self) -> None:
         char = new_character(self.lib, "Minh", "", [(b"x", ".png")])
         self.film_with_scenes([char["id"]])
@@ -179,7 +195,8 @@ class StudioFilmsTest(unittest.TestCase):
         store = Store(self.settings.db_path)
         try:
             store.sync(batch, scene_specs(self.lib, film))
-            self.assertEqual(json.loads(store.rows(batch)[1].spec.to_json())["after"], pilot)
+            row = next(r for r in store.rows(batch) if r.job_id == later)   # rows sort by job id, not scene order
+            self.assertEqual(json.loads(row.spec.to_json())["after"], pilot)
             clip = self.settings.output_dir / batch / "clips" / f"{pilot}.mp4"
             clip.parent.mkdir(parents=True, exist_ok=True)
             self.studio._lock_voices(fid, {pilot: make_clip(clip)})   # what the verify hook does

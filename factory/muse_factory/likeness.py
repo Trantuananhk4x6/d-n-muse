@@ -29,7 +29,7 @@ from .characters import face_refs
 from .films import find_scene
 from .library import Library
 from .media import require
-from . import identity
+from . import identity, kinds
 
 SAME_PERSON = 0.36     # SFace cosine: same person at or above this (OpenCV's calibrated threshold)
 REJECT_BELOW = 0.18    # a clip whose typical face scores below this is clearly someone else
@@ -122,6 +122,8 @@ def expected_people(lib: Library, film: dict, scene: dict) -> dict[str, list[Pat
     out: dict[str, list[Path]] = {}
     for person in people:
         member = cast.get(person.get("cid") or "")
+        if kinds.of(person, member) != kinds.HUMAN:
+            continue   # the face model only knows human faces; a cat would always "fail"
         refs = face_refs(lib, member, 3) if member else identity.ref_paths(lib, film, person, "c")
         if refs:
             out[person["name"]] = [Path(r) for r in refs]

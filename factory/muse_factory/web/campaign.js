@@ -133,7 +133,12 @@ function refTile(ref) {
       h("button", { type: "button", class: "qc-x", "aria-label": `Bỏ ${ref.tag}`, text: "×", onclick: remove })),
     h("input", { class: "qc-name", value: ref.name || "", maxlength: "60", "aria-label": `Tên ${ref.tag}`,
       placeholder: ref.role === "product" ? "Tên sản phẩm" : ref.role === "place" ? "Tên nơi" : "Tên",
-      oninput: (e) => { ref.name = e.target.value; } }));
+      oninput: (e) => { ref.name = e.target.value; } }),
+    // an uploaded NV photo can be a pet or a mascot object: say so, or Muse turns it into a person
+    ref.role === "character" && ref.source === "media" ? h("select", { class: "qc-subject",
+      "aria-label": `${ref.tag} là người, con vật hay đồ vật`, onchange: (e) => { ref.subject = e.target.value; } },
+      [["", "Tự nhận"], ["nguoi", "Người"], ["con-vat", "Con vật"], ["do-vat", "Đồ vật"]].map(([v, t]) =>
+        h("option", { value: v, text: t, selected: (ref.subject || "") === v }))) : null);
 }
 
 function upload(role, files) {
@@ -192,7 +197,7 @@ async function openCharacterPicker() {
 
 function brief() {
   return { ...form, idea: $("#qc-idea").value, brand: $("#qc-brand").value,
-           refs: form.refs.map(({ tag, role, source, id, name }) => ({ tag, role, source, id, name })) };
+           refs: form.refs.map(({ tag, role, source, id, name, subject }) => ({ tag, role, source, id, name, subject })) };
 }
 
 function fillForm(c) {

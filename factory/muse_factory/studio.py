@@ -36,7 +36,7 @@ from .config import PROJECT_ROOT, Settings
 from .errors import FactoryError, vi_reason
 from .characters import (ANGLES, add_photos, analyze_character, clear_voice, delete_image, face_refs, make_angles,
                          new_character, set_voice, voice_from_clip, voice_ref)
-from . import identity, publish
+from . import identity, kinds, publish
 from . import likeness, qc
 from .ads import write_ads
 from .films import (CLIP_SECONDS, FULL_FILM, MAX_LONG_SECONDS, POST_DEFAULTS, Library, add_take, base_job,
@@ -1168,7 +1168,10 @@ class Studio:
         url = lambda n: self._media_url(folder / n) if n else None  # noqa: E731
         analysis = c.get("analysis") or {}
         crops = [x for x in analysis.get("crops") or [] if (folder / x["file"]).is_file()] if analysis.get("human") else []
-        return {**c, "photo_urls": [url(n) for n in c.get("photos") or []],
+        kind = kinds.of(c)
+        # angles drawn before the kind existed (or for another kind) used the wrong prompt
+        stale = bool(c.get("angles")) and (c.get("angles_kind") or kinds.HUMAN) != kind
+        return {**c, "kind": kind, "angles_stale": stale, "photo_urls": [url(n) for n in c.get("photos") or []],
                 "images": [{"name": a["file"], "label": labels.get(a["view"], a["view"]), "url": url(a["file"]),
                             "angle": True, "score": a.get("score")} for a in c.get("angles") or []]
                 + [{"name": x["file"], "label": "Mặt (cắt)" if x["kind"] == "face" else "Ngang vai (cắt)",
@@ -1184,14 +1187,15 @@ class Studio:
 
     def characters(self) -> dict:
         return {"characters": [self._char_view(c) for c in self.lib.characters()],
-                "angles": [{"key": k, "label": label} for k, label, _ in ANGLES]}
+                "angles": [{"key": k, "label": label} for k, label, _ in ANGLES],
+                "kinds": [{"key": k, "label": kinds.LABELS[k]} for k in kinds.KINDS]}
 
     def add_character(self, body: dict) -> dict:
         if body.get("consent") is not True:
             raise FactoryError("Hãy xác nhận bạn có quyền dùng gương mặt này")
         photos = [_decode_image(u) for u in (body.get("photos") or [])[:8]]
         char = new_character(self.lib, str(body.get("name") or ""), str(body.get("description") or ""),
-                             photos, str(body.get("voice_desc") or ""))
+                             photos, str(body.get("voice_desc") or ""), str(body.get("kind") or ""))
         if body.get("voice"):
             set_voice(self.lib, char["id"], *_decode_audio(body["voice"]))
         if body.get("angles", True):
@@ -1230,6 +1234,8 @@ class Studio:
                        (("name", 40), ("description", 400), ("voice_desc", 200)) if body.get(k) is not None}
             if changes.get("name") == "":
                 raise FactoryError("Nhân vật cần có tên")
+            if kinds.normalize(body.get("kind")):
+                changes["kind"] = kinds.normalize(body.get("kind"))
             self.lib.update_character(cid, **changes)
         elif verb == "photos":
             add_photos(self.lib, cid, [_decode_image(u) for u in (body.get("photos") or [])[:8]])
@@ -1384,7 +1390,7 @@ class Studio:
             member = self.lib.character(c["cid"]) if c.get("cid") and self.lib.char_dir(c["cid"]).exists() else None
             url = (self._char_view(member)["sheet_url"] if member else
                    self._media_url(folder / c["portrait"]) if c.get("portrait") else None)
-            chars.append({**c, "image_url": url, "member": member["name"] if member else None,
+            chars.append({**c, "subject": kinds.of(c, member), "image_url": url, "member": member["name"] if member else None,
                           "scenes": sum(1 for s in scenes if c in identity.scene_people(ident, s))})
         locs = [{**loc, "image_url": self._media_url(folder / loc["image"]) if loc.get("image") else None,
                  "scenes": sum(1 for s in scenes if identity.scene_location(ident, s) is loc)}
@@ -1782,7 +1788,7 @@ class Studio:
             char = self.lib.character(str(cid))
             refs = self.lib.character_refs(char)
             if refs:
-                faces.append((char["name"], char.get("description") or "", refs[0]))
+                faces.append((char["name"], char.get("description") or "", refs[0], kinds.of(char)))
         instruction = str(body.get("instruction") or "")[:1200]
         specs = remake_specs(self.samples, fid, sid, faces, instruction,
                              keep_dialogue=bool(body.get("keep_dialogue", True)),
@@ -2119,6 +2125,10 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.test_account(m.group(1)))
                 if path == "/api/characters":
                     return self._json(200, studio.add_character(self._body()))
+                if path == "/api/kind-guess":   # live hint in the new-character form
+                    body = self._body()
+                    kind = kinds.guess(str(body.get("name") or ""), str(body.get("description") or ""))
+                    return self._json(200, {"kind": kind, "label": kinds.LABELS[kind]})
                 m = re.match(r"^/api/characters/([0-9a-z]+)/([a-z-]+)$", path)
                 if m:
                     return self._json(200, studio.character_action(m.group(1), m.group(2), self._body()))

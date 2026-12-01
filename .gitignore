@@ -9,6 +9,8 @@ __pycache__/
 .playwright-mcp/
 *.db
 *.log
-.claude/
+.claude/*
+!.claude/skills/
+!.claude/launch.json
 lan-key.txt
 spikes/out/
