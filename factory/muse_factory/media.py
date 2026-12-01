@@ -38,7 +38,10 @@ EASE_RATIO = 0.35       # frames moving slower than this share of the clip's typ
 MAX_EASE = 0.75         # trim at most this much of a speed ramp from either end
 MIN_MOTION = 0.8        # clips calmer than this (mean luma change per frame) are left alone
 COLOR_STRENGTH = 0.7    # how far a clip is pulled toward its location's look
-JOIN_SECONDS = {"seamless": 0.25, "cut": 0.6, "scene": 1.0}   # calm blends: never a flash cut
+# seamless: the frames already match, 2 frames of blend only hide leftover grain/colour; cut: a new
+# angle in the same place is an editor's straight cut (a long dissolve there ghosts the actor twice)
+JOIN_SECONDS = {"seamless": 0.083, "cut": 0.125, "scene": 1.0}
+PICKUP_FRAMES = 2       # a chained clip repeats its start image for a frame or two: pick up after them
 MIN_KEEP = 3.0          # every shot stays on screen at least this long after trims...
 MAX_TRIM_SHARE = 0.2    # ...and trims never remove more than this share of it
 CTA_HOLD = 2.0          # ads: hold the last frame this long so the call to action can be read
@@ -207,6 +210,17 @@ def trim_bounds(stats: ClipStats, ease_tail: bool = True) -> tuple[float, float]
     return round(head, 3), round(tail, 3)
 
 
+def handover_tail(stats: ClipStats) -> float:
+    """Seconds before the end of a clip where a chained next clip takes over. Generators ease
+    camera and actors to rest in the last frames; a clip started from that resting frame begins
+    from a standstill and the join reads as a hitch even when the pixels match. So the next
+    clip is seeded from the last frame that still moves at speed (`last_frame`), and `assemble`
+    cuts this clip at that same frame."""
+    _head, slow = ease_bounds(stats.motion, stats.fps)
+    tail = max(stats.freeze[1], slow)
+    return round(max(0.0, min(tail, stats.seconds - MIN_KEEP)), 3)
+
+
 def color_offsets(stats: list[ClipStats], groups: list[str]) -> list[tuple[float, float, float] | None]:
     """Per clip (dY, dU, dV) that pulls its average colour toward the median of the other
     clips shot in the same location. Gentle and capped: a lamp switched off stays dark."""
@@ -346,9 +360,12 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
         if trim and smart:
             # a slow ending is only trimmed when the next shot continues it; before a cut the
             # shot keeps its last beat (final words, a look) so nothing ends mid-action
-            head, tail = trim_bounds(stats[i], ease_tail=i + 1 < len(clips) and joins[i] == "seamless")
-            if i and joins[i - 1] == "seamless":  # its first frame repeats the previous clip's last one
-                head = max(head, round(1 / (stats[i].fps or fps), 3))
+            head, tail = trim_bounds(stats[i], ease_tail=False)
+            if i + 1 < len(clips) and joins[i] == "seamless":
+                tail = handover_tail(stats[i])  # exactly where the next clip was seeded (last_frame)
+                head = min(head, max(0.0, stats[i].seconds - tail - MIN_KEEP))
+            if i and joins[i - 1] == "seamless":  # its first frames repeat the previous clip's hand-over frame
+                head = max(head, round(PICKUP_FRAMES / (stats[i].fps or fps), 3))
             bounds: tuple[float, float] | None = (head, tail)
         else:
             bounds = None
@@ -402,8 +419,11 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
 
 
 def join_clips(clips: list[Path], dest: Path, aspect: str, loudnorm: bool = True,
-               transition: str = "fade") -> Path:
-    return assemble(clips, dest, aspect, transition=transition, loudnorm=loudnorm)[0]
+               transition: str = "fade", joins: list[str] | None = None) -> Path:
+    """joins (per gap "seamless" | "cut" | "scene") switches to the smart edit: chained parts
+    are cut at their hand-over frame instead of dissolved."""
+    return assemble(clips, dest, aspect, transition="auto" if joins else transition, loudnorm=loudnorm,
+                    joins=joins)[0]
 
 
 # ---- finishing: subtitles, music, title card, 1080p ---------------------------------
@@ -495,8 +515,22 @@ def extract_audio(video: Path, dest: Path, start: float = 0.0, seconds: float | 
 
 
 def last_frame(video: Path, dest: Path) -> Path:
-    """Save the final (non-frozen) frame of a clip as JPEG, to continue the next scene."""
+    """Save the hand-over frame of a clip as JPEG, to continue the next scene: the last frame
+    before the picture freezes or eases to rest (see handover_tail), else the final frame."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stats = clip_stats(video)
+        at = stats.seconds - handover_tail(stats) - 1 / (stats.fps or 24.0)
+    except (OSError, FactoryError, ValueError, subprocess.SubprocessError):
+        stats, at = None, 0.0
+    if stats and handover_tail(stats) > 0 and at > 0:
+        try:
+            _ffmpeg(["-ss", f"{at:.3f}", "-i", str(video), "-frames:v", "1", "-update", "1", "-q:v", "2", str(dest)],
+                    120, "lấy khung bàn giao")
+        except FactoryError:
+            pass
+        if dest.is_file():
+            return dest
     _ffmpeg(["-sseof", "-0.25", "-i", str(video), "-update", "1", "-q:v", "2", str(dest)],
             120, "lấy khung cuối")
     if not dest.is_file():

@@ -3,6 +3,11 @@
 POST /score {"people": {"Lan": [b64 jpg, ...], ...}, "frames": [b64 jpg, ...], "min_face": 80}
 -> {"refs": {"Lan": 2, ...},                       # reference photos where a face was found
     "faces": [{"frame": 0, "size": 212, "best": "Lan", "score": 0.61, "scores": {"Lan": 0.61}}, ...]}
+POST /detect {"images": [b64 jpg, ...], "min_face": 40}
+-> {"images": [{"w": 1080, "h": 1920, "faces": [{"box": [x, y, w, h], "conf": 0.93, "size": 212,
+     "sharp": 140.2, "frontal": 0.91, "feat": [128 floats]}, ...]}, ...]}
+POST /crop {"image": b64, "rects": [[x, y, w, h, out_w, out_h], ...]}
+-> {"crops": [b64 jpg, ...]}   # same orientation as /detect boxes (EXIF applied), edges extended outside the image
 GET /health -> {"ok": true}
 
 Scores are SFace cosine similarities (same person usually >= 0.36). Decisions stay in the factory.
@@ -39,17 +44,50 @@ class Scorer:
         self.detector = cv2.FaceDetectorYN.create(DETECT, "", (320, 320), 0.8, 0.3, 50)
         self.recognizer = cv2.FaceRecognizerSF.create(RECOG, "")
 
-    def faces(self, img: np.ndarray, min_face: int) -> list[tuple[int, np.ndarray]]:
+    def detect(self, img: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+        """Raw YuNet rows in `img` coordinates. A face filling the frame (close-up portrait) is
+        often missed, so retry once on a padded copy and map the boxes back."""
         h, w = img.shape[:2]
         self.detector.setInputSize((w, h))
         _, found = self.detector.detect(img)
+        if found is not None and len(found):
+            return img, list(found)
+        pad = int(max(h, w) * 0.35)
+        padded = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(128, 128, 128))
+        self.detector.setInputSize((w + 2 * pad, h + 2 * pad))
+        _, found = self.detector.detect(padded)
+        return padded, list(found) if found is not None else []
+
+    def faces(self, img: np.ndarray, min_face: int) -> list[tuple[int, np.ndarray]]:
+        src, found = self.detect(img)
         out = []
-        for face in found if found is not None else []:
+        for face in found:
             size = int(min(face[2], face[3]))
             if size < min_face:
                 continue
-            aligned = self.recognizer.alignCrop(img, face)
+            aligned = self.recognizer.alignCrop(src, face)
             out.append((size, self.recognizer.feature(aligned)))
+        return out
+
+    def describe(self, img: np.ndarray, min_face: int) -> list[dict]:
+        """Every face with its box (original coordinates), sharpness, frontalness and embedding."""
+        src, found = self.detect(img)
+        off = (src.shape[1] - img.shape[1]) // 2
+        out = []
+        for face in found:
+            size = int(min(face[2], face[3]))
+            if size < min_face:
+                continue
+            x, y, fw, fh = (float(v) for v in face[:4])
+            aligned = self.recognizer.alignCrop(src, face)
+            gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+            reye, leye, nose = face[4:6], face[6:8], face[8:10]
+            dr, dl = float(np.linalg.norm(nose - reye)), float(np.linalg.norm(nose - leye))
+            out.append({"box": [round(x - off, 1), round(y - off, 1), round(fw, 1), round(fh, 1)],
+                        "conf": round(float(face[14]), 3), "size": size,
+                        "sharp": round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 1),
+                        "frontal": round(1.0 - abs(dr - dl) / max(dr + dl, 1e-6), 3),
+                        "feat": [round(float(v), 5) for v in self.recognizer.feature(aligned).flatten()]})
         return out
 
     def score(self, body: dict) -> dict:
@@ -80,6 +118,22 @@ class Scorer:
         return {"refs": {k: len(v) for k, v in refs.items()}, "faces": result}
 
 
+def crops(body: dict) -> list[str]:
+    img = _image(body.get("image") or "")
+    if img is None:
+        raise ValueError("bad image")
+    out = []
+    for x, y, w, h, ow, oh in body.get("rects") or []:
+        x, y, w, h, ow, oh = (int(round(v)) for v in (x, y, w, h, ow, oh))
+        pad = max(0, -x, -y, x + w - img.shape[1], y + h - img.shape[0])
+        src = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE) if pad else img
+        part = src[y + pad:y + pad + h, x + pad:x + pad + w]
+        part = cv2.resize(part, (ow, oh), interpolation=cv2.INTER_LANCZOS4 if ow > w else cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", part, [cv2.IMWRITE_JPEG_QUALITY, 94])
+        out.append(base64.b64encode(jpg.tobytes()).decode() if ok else "")
+    return out
+
+
 import threading  # noqa: E402
 
 _local = threading.local()
@@ -104,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True}) if self.path == "/health" else self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/score":
+        if self.path not in ("/score", "/detect", "/crop"):
             self._send(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length") or 0)
@@ -113,7 +167,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = json.loads(self.rfile.read(length))
-            self._send(200, scorer().score(body))
+            if self.path == "/crop":
+                self._send(200, {"crops": crops(body)})
+            elif self.path == "/detect":
+                min_face = int(body.get("min_face") or 40)
+                out = []
+                for b64 in body.get("images") or []:
+                    img = _image(b64)
+                    out.append({"w": 0, "h": 0, "faces": []} if img is None else
+                               {"w": img.shape[1], "h": img.shape[0], "faces": scorer().describe(img, min_face)})
+                self._send(200, {"images": out})
+            else:
+                self._send(200, scorer().score(body))
         except Exception as exc:  # report, never crash the server
             self._send(400, {"error": str(exc)[:300]})
 

@@ -22,6 +22,19 @@ const PURPOSE_ICONS = {
   "mon-an": '<path d="M4 13h16a8 8 0 0 1-16 0z"/><path d="M9 9c0-1.5 1-1.5 1-3M13 9c0-1.5 1-1.5 1-3"/>',
 };
 const STATUS_TEXT = { queued: "Đang chờ lượt", working: null, failed: "Chưa tạo được", draft: "Chưa tạo" };
+// framing the planner assigned to each shot (campaign.FRAMES)
+const FRAME_LABELS = {
+  hero: "Ảnh chủ đạo", lifestyle: "Khoảnh khắc thật", detail: "Cận chi tiết", flatlay: "Từ trên xuống",
+  emotion: "Cảm xúc", pov: "Góc nhìn người dùng", space: "Khoảng trống cho chữ", wide: "Toàn cảnh",
+  full: "Toàn thân", three: "Ba phần tư", face: "Gương mặt lớn", turn: "Nhiều tư thế",
+  setup: "Mở đầu", turnpoint: "Bước ngoặt", payoff: "Kết",
+};
+const TOOL_ICONS = {
+  redo: '<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+  open: '<path d="M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+};
 const svg = (paths, cls = "") => {
   const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   el.setAttribute("viewBox", "0 0 24 24");
@@ -208,7 +221,7 @@ async function submit(e) {
     const c = await api("/api/campaigns", brief());
     current = c;
     openId = c.id;
-    history.replaceState(null, "", `#quang-cao/${c.id}`);
+    location.hash = `#quang-cao/${c.id}`;   // through the router: keeps state.arg in sync
     await loadList();
     renderBoard();
     $("#qc-board").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -251,12 +264,15 @@ function renderBoard() {
   const n = counts(c);
   const left = c.shots.length - n.done;
   const busy = n.working + n.queued;
+  $(".qc-layout").classList.toggle("has-shots", c.shots.length > 0);
   let head = board.querySelector(".qc-board-head");
   if (!head || head.dataset.id !== c.id) {
     cards.clear();
     head = h("header", { class: "qc-board-head", "data-id": c.id });
     board.replaceChildren(head, h("div", { class: "qc-note", hidden: true }), h("div", { class: "qc-shots" }));
   }
+  const [aw, ah] = c.aspect.split(":").map(Number);
+  board.querySelector(".qc-shots").className = `qc-shots ${aw < ah ? "portrait" : aw > ah ? "landscape" : ""}`.trim();
   const unit = video ? "video" : "ảnh";
   head.replaceChildren(
     h("div", { class: "qc-board-title" },
@@ -265,14 +281,15 @@ function renderBoard() {
         h("span", { class: "qc-pill", text: purposeLabel(c.purpose) }),
         h("span", { class: "qc-pill", text: video ? `Video ${c.aspect}, ${c.seconds} giây` : `Ảnh ${c.aspect}` }),
         h("span", { class: "qc-pill", text: styleLabel(c.style) }),
-        c.shots.length ? h("span", { class: "qc-pill strong", text: `${n.done}/${c.shots.length} xong` + (busy ? `, ${busy} đang làm` : "") + (n.failed ? `, ${n.failed} lỗi` : "") }) : null)),
+        ...(c.shots.length ? [h("span", { class: "qc-pill strong", text: `${n.done}/${c.shots.length} xong` + (busy ? `, ${busy} đang làm` : "") + (n.failed ? `, ${n.failed} lỗi` : "") })] : []))),
     h("div", { class: "qc-board-actions" },
       h("button", { type: "button", class: "btn primary", disabled: !left || c.plan_status === "working" || !c.shots.length,
         onclick: () => render(null),
         text: n.done && left ? `Tạo ${left} ${unit} còn lại` : left ? `${video ? "Dựng" : "Tạo"} ${c.shots.length} ${unit}` : `Đã xong ${c.shots.length} ${unit}` }),
       h("button", { type: "button", class: "btn", onclick: addShot, disabled: c.plan_status === "working", text: "Thêm cảnh" }),
       h("button", { type: "button", class: "btn ghost", onclick: replan, disabled: c.plan_status === "working", text: "Lên lại kịch bản" }),
-      h("button", { type: "button", class: "btn ghost danger", onclick: removeCampaign, text: "Xoá" })));
+      h("button", { type: "button", class: "icon-btn danger", onclick: removeCampaign, title: "Xoá chiến dịch",
+        "aria-label": "Xoá chiến dịch" }, svg(TOOL_ICONS.trash))));
   const note = board.querySelector(".qc-note");
   if (c.plan_status === "working") {
     note.hidden = false;
@@ -302,55 +319,69 @@ function renderBoard() {
   });
 }
 
+// Picture first (framing badge + tools on it), then title, headline, references; the prompt folds away.
 function shotCard(shot) {
   const card = h("article", { class: "qc-shot", "data-key": shot.key },
-    h("div", { class: "qc-frame" }),
+    h("div", { class: "qc-frame" },
+      h("div", { class: "qc-media" }),
+      h("span", { class: "qc-badge" }, h("b"), h("span")),
+      h("div", { class: "qc-tools" })),
     h("div", { class: "qc-shot-body" },
       h("div", { class: "qc-shot-head" },
-        h("span", { class: "qc-shot-n" }),
         h("input", { class: "qc-shot-title", maxlength: "60", "aria-label": "Tên cảnh", oninput: edited }),
-        h("button", { type: "button", class: "icon-btn qc-del", "aria-label": "Bỏ cảnh này", onclick: () => removeShot(shot.key) },
-          svg('<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>'))),
+        h("button", { type: "button", class: "icon-btn qc-del", title: "Bỏ cảnh này", "aria-label": "Bỏ cảnh này",
+          onclick: () => removeShot(shot.key) }, svg(TOOL_ICONS.trash))),
+      h("input", { class: "qc-headline", maxlength: "80", placeholder: "Tiêu đề in trên ảnh (sửa là in lại ngay)",
+        "aria-label": "Tiêu đề in trên ảnh", oninput: edited }),
       h("div", { class: "qc-tags" }),
-      h("textarea", { class: "qc-prompt", rows: "5", maxlength: "1500", "aria-label": "Mô tả cảnh", oninput: edited }),
-      h("input", { class: "qc-headline", maxlength: "80", placeholder: "Tiêu đề in trên ảnh", "aria-label": "Tiêu đề in trên ảnh", oninput: edited }),
+      h("details", { class: "qc-more" },
+        h("summary", {}, h("span")),
+        h("textarea", { class: "qc-prompt", rows: "6", maxlength: "1500", "aria-label": "Mô tả cảnh cho Muse", oninput: edited })),
       h("p", { class: "qc-shot-error", hidden: true }),
       h("div", { class: "qc-shot-actions" })));
   return card;
 }
 
 function edited(e) {
-  const key = e.target.closest(".qc-shot").dataset.key;
-  dirty.add(key);
+  const card = e.target.closest(".qc-shot");
+  dirty.add(card.dataset.key);
+  if (e.target.classList.contains("qc-prompt")) card.querySelector(".qc-more summary span").textContent = e.target.value;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 900);
 }
 
+const tool = (icon, label, attrs) => h(attrs.href ? "a" : "button", {
+  class: "qc-tool", title: label, "aria-label": label, ...(attrs.href ? {} : { type: "button" }), ...attrs }, svg(TOOL_ICONS[icon]));
+
 function updateCard(card, shot, i) {
   const c = current;
   const video = c.output === "video";
-  card.querySelector(".qc-shot-n").textContent = String(i + 1);
+  const badge = card.querySelector(".qc-badge");
+  badge.querySelector("b").textContent = String(i + 1);
+  badge.querySelector("span").textContent = FRAME_LABELS[shot.frame] || `Cảnh ${i + 1}`;
   const frame = card.querySelector(".qc-frame");
+  const media = card.querySelector(".qc-media");
   frame.style.aspectRatio = ratio(c.aspect);
   const sig = `${shot.status}|${shot.url || ""}`;
   if (frame.dataset.sig !== sig) {
     frame.dataset.sig = sig;
     frame.className = `qc-frame ${shot.status}`;
     if (shot.url && video) {
-      frame.replaceChildren(h("video", { src: shot.url, controls: true, preload: "metadata", playsinline: true }));
+      media.replaceChildren(h("video", { src: shot.url, controls: true, preload: "metadata", playsinline: true }));
     } else if (shot.url) {
-      frame.replaceChildren(h("a", { href: shot.url, target: "_blank", rel: "noopener", "aria-label": "Mở ảnh cỡ lớn" },
+      media.replaceChildren(h("a", { href: shot.url, target: "_blank", rel: "noopener", "aria-label": "Mở ảnh cỡ lớn" },
         h("img", { src: shot.url, alt: shot.title, loading: "lazy" })));
     } else {
       const text = shot.status === "working" ? (video ? "Muse đang dựng…" : "Muse đang vẽ…") : STATUS_TEXT[shot.status] || "Chưa tạo";
-      frame.replaceChildren(h("span", { class: "qc-frame-state" },
-        shot.status === "working" || shot.status === "queued" ? h("span", { class: "pulse" }) : null, text));
+      media.replaceChildren(h("span", { class: "qc-frame-state" },
+        ...(shot.status === "working" || shot.status === "queued" ? [h("span", { class: "pulse" })] : []), text));
     }
   }
   const editing = dirty.has(shot.key) || card.contains(document.activeElement);
   if (!editing) {
     card.querySelector(".qc-shot-title").value = shot.title;
     card.querySelector(".qc-prompt").value = shot.prompt;
+    card.querySelector(".qc-more summary span").textContent = shot.prompt;
     card.querySelector(".qc-headline").value = shot.headline || "";
     card.dataset.refs = JSON.stringify(shot.refs || []);
   }
@@ -370,11 +401,15 @@ function updateCard(card, shot, i) {
   err.hidden = !shot.error;
   err.textContent = shot.error || "";
   const busy = shot.status === "working" || shot.status === "queued";
-  const label = shot.status === "failed" ? "Thử lại" : shot.url ? "Làm lại" : video ? "Dựng" : "Tạo";
-  card.querySelector(".qc-shot-actions").replaceChildren(
-    h("button", { type: "button", class: "btn sm" + (shot.url ? "" : " primary"), disabled: busy, text: label,
-      onclick: () => render([shot.key]) }),
-    shot.url ? h("a", { class: "btn sm ghost", href: shot.url, download: "", text: "Tải về" }) : null);
+  // a finished picture keeps its tools on the picture; an unfinished one gets one clear button
+  card.querySelector(".qc-tools").replaceChildren(...(shot.url ? [
+    tool("redo", video ? "Dựng lại cảnh này" : "Vẽ lại ảnh này", { disabled: busy, onclick: () => render([shot.key]) }),
+    tool("download", "Tải về", { href: shot.url, download: "" }),
+    ...(video ? [] : [tool("open", "Mở ảnh cỡ lớn", { href: shot.url, target: "_blank", rel: "noopener" })]),
+  ] : []));
+  const label = shot.status === "failed" ? "Thử lại" : video ? "Dựng cảnh này" : "Tạo ảnh này";
+  card.querySelector(".qc-shot-actions").replaceChildren(...(shot.url || busy ? [] : [
+    h("button", { type: "button", class: "btn primary", text: label, onclick: () => render([shot.key]) })]));
 }
 
 function collect() {
@@ -442,7 +477,7 @@ async function removeCampaign() {
     await api(`/api/campaigns/${current.id}/delete`, {});
     current = null;
     openId = null;
-    history.replaceState(null, "", "#quang-cao");
+    location.hash = "#quang-cao";
     await loadList();
     renderBoard();
   } catch (e) { toast(e.message, true); }
@@ -477,13 +512,17 @@ function wire() {
     renderForm();
   }));
   $("#qc-file").addEventListener("change", (e) => { upload(uploadRole, [...e.target.files]); e.target.value = ""; });
+  $("#qc-brief-toggle").addEventListener("click", (e) => {   // narrow screens: the desk folds under the board
+    const open = $(".qc-layout").classList.toggle("desk-open");
+    e.currentTarget.setAttribute("aria-expanded", String(open));
+  });
   $("#qc-new").addEventListener("click", () => {
     current = null;
     openId = null;
     form.refs = [];
     $("#qc-idea").value = "";
     $("#qc-brand").value = "";
-    history.replaceState(null, "", "#quang-cao");
+    location.hash = "#quang-cao";
     renderForm(); renderRecent(); renderBoard();
     $("#qc-idea").focus();
   });
@@ -507,7 +546,7 @@ export async function refreshCampaigns(arg) {
       current = await api(`/api/campaigns/${openId}`);
     }
   } catch (e) {
-    if (openId && /404|Không tìm thấy/.test(e.message)) { openId = null; current = null; history.replaceState(null, "", "#quang-cao"); }
+    if (openId && /404|Không tìm thấy/.test(e.message)) { openId = null; current = null; location.hash = "#quang-cao"; }
     else toast(e.message, true);
   }
   renderBoard();

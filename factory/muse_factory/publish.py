@@ -143,7 +143,8 @@ def _fallback(film: dict, e_no: int) -> dict:
     episodes = film.get("episodes") or []
     ep = episodes[e_no - 1] if 0 < e_no <= len(episodes) else {}
     genre = GENRES.get(film.get("genre") or "", ("Phim ngắn",))[0]
-    title = f"{film['title']} - Tập {e_no}: {ep.get('title') or ''}".strip(" :-")
+    from .films import episode_title   # local: films imports nothing from here, keep it that way
+    title = f"{film['title']} - {episode_title(e_no, ep.get('title') or '')}"
     desc = [ep.get("summary") or f"Tập {e_no} của {film['title']}.", "Xem đến cuối để biết chuyện gì xảy ra!"]
     tags = [_tag(film["title"].title()), _tag(genre.title()), "#PhimNgan", "#PhimHay", "#ShortDrama",
             "#XuHuong", "#Review", "#PhimViet"]

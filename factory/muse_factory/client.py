@@ -29,9 +29,10 @@ class MuseClient:
         self.writer: Any = None   # claude.ClaudeWriter: when it has a key, text jobs go to Claude
 
     # ---- low level -------------------------------------------------------
-    def _request(self, method: str, path: str, body: dict | None = None) -> Any:
+    def _request(self, method: str, path: str, body: dict | None = None,
+                 headers: dict[str, str] | None = None) -> Any:
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-        req = urllib.request.Request(self.server + path, data=data, method=method)
+        req = urllib.request.Request(self.server + path, data=data, method=method, headers=headers or {})
         req.add_header("Accept", "application/json")
         if data is not None:
             req.add_header("Content-Type", "application/json; charset=utf-8")
@@ -80,9 +81,12 @@ class MuseClient:
         except (KeyError, IndexError, TypeError):
             raise ApiError(502, f"Muse không trả lời: {str(res)[:200]}") from None
 
-    def create_image(self, prompt: str, images: list[str], aspect: str = "3:4") -> str:
+    def create_image(self, prompt: str, images: list[str], aspect: str = "3:4", idempotency: str = "") -> str:
+        """Queue a picture. With `idempotency`, sending the same request again (after a timeout) returns
+        the task already queued instead of drawing the picture twice."""
         res = self._request("POST", "/v1/images/tasks",
-                            {"prompt": prompt, "images": images, "aspect_ratio": aspect})
+                            {"prompt": prompt, "images": images, "aspect_ratio": aspect},
+                            {"Idempotency-Key": idempotency} if idempotency else None)
         task_id = res.get("task_id") or res.get("id")
         if not task_id:
             raise ApiError(502, f"server không trả task_id: {res}")

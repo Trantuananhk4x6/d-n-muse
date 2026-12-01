@@ -67,6 +67,23 @@ class FaceQC:
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read())
 
+    def _post(self, path: str, payload: dict) -> dict:
+        req = urllib.request.Request(self.url + path, data=json.dumps(payload).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read())
+
+    def detect(self, images: list[Path], min_face: int = 40) -> list[dict]:
+        """Per image {w, h, faces: [{box, conf, size, sharp, frontal, feat}]} (see faceqc /detect)."""
+        enc = lambda p: base64.b64encode(Path(p).read_bytes()).decode()  # noqa: E731
+        return self._post("/detect", {"images": [enc(p) for p in images], "min_face": min_face})["images"]
+
+    def crop(self, image: Path, rects: list[tuple[float, ...]]) -> list[bytes]:
+        """JPEG bytes for each (x, y, w, h, out_w, out_h) rectangle, in /detect coordinates."""
+        data = self._post("/crop", {"image": base64.b64encode(Path(image).read_bytes()).decode(),
+                                    "rects": [list(r) for r in rects]})
+        return [base64.b64decode(c) for c in data["crops"]]
+
 
 def sample_frames(clip: Path, folder: Path, fps: float = FPS, limit: int = 24) -> list[Path]:
     """JPEG frames at `fps`, longest side 720 px."""
@@ -156,3 +173,18 @@ def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
     if reason:
         raise ValueError(reason)
     return summary
+
+
+def image_people_score(lib: Library, qc: FaceQC, film: dict, scene: dict, image: Path) -> float | None:
+    """Keyframe check: the weakest expected person's best face score in a still image.
+    None when there is nothing to judge (no people with photos, no large face, checker down)."""
+    people = expected_people(lib, film, scene)
+    if not people or not qc.available():
+        return None
+    try:
+        faces = qc.score(people, [image]).get("faces") or []
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    if not faces:
+        return None
+    return min(max((f["scores"].get(name, 0.0) for f in faces), default=0.0) for name in people)

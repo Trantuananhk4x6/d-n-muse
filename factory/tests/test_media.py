@@ -191,13 +191,24 @@ class MediaTest(unittest.TestCase):
         for c, want in enumerate((5.0, -2.0, 2.0)):
             self.assertAlmostEqual(b[c] - a[c], want, delta=1.0)
 
+    def test_handover_frame_is_taken_before_the_slow_tail(self) -> None:
+        from muse_factory.media import ClipStats, handover_tail
+        moving = (6.0,) * 220
+        eased = ClipStats(10.0, 24.0, moving + (0.5,) * 12, (120.0, 128.0, 128.0), (0.0, 0.0))
+        self.assertAlmostEqual(handover_tail(eased), 0.5, delta=0.05)              # the next clip starts where motion still runs
+        frozen = ClipStats(10.0, 24.0, moving + (0.0,) * 20, (120.0, 128.0, 128.0), (0.0, 0.9))
+        self.assertEqual(handover_tail(frozen), 0.9)
+        self.assertEqual(handover_tail(ClipStats(10.0, 24.0, moving, (120.0, 128.0, 128.0), (0.0, 0.0))), 0.0)
+        short = ClipStats(3.2, 24.0, (6.0,) * 60 + (0.5,) * 17, (120.0, 128.0, 128.0), (0.0, 0.0))
+        self.assertAlmostEqual(handover_tail(short), 0.2, delta=0.01)   # never below MIN_KEEP on screen
+
     def test_auto_joins_blend_per_kind(self) -> None:
         clips = [self.clip(f"j{i}", seconds=3) for i in range(3)]
         out, timeline = assemble(clips, self.root / "final" / "auto.mp4", "9:16", transition="auto",
                                  joins=["seamless", "scene"], groups=["a", "a", "b"])
         lengths = [end - start for start, end in timeline]
         blends = [timeline[i][1] - timeline[i + 1][0] for i in range(2)]
-        self.assertAlmostEqual(blends[0], 0.25, delta=0.002)     # seamless: a quarter second
+        self.assertAlmostEqual(blends[0], 0.083, delta=0.002)    # seamless: frames match, 2 frames of blend
         self.assertAlmostEqual(blends[1], 0.74, delta=0.02)      # scene wants 1 s, capped at a quarter of ~2.96 s
         self.assertAlmostEqual(lengths[1], 3 - 1 / 24, delta=0.1)  # duplicate first frame dropped
         self.assertAlmostEqual(sum(lengths), 9 - 1 / 24, delta=0.15)

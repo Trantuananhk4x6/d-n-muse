@@ -104,7 +104,7 @@ def write_ads(lib: Library, client: MuseClient, fid: str, chat: Callable[[MuseCl
               should_stop: Callable[[], bool] = lambda: False) -> dict:
     """One episode per variant (A, B, C...), each a complete ad with its own hook angle."""
     from .films import style_text
-    from .writer import LENSES, RULES, SCENE_FIELDS, _cast, clean_scene
+    from .writer import RULES, SCENE_FIELDS, _cast, clean_scene
 
     film = lib.film(fid)
     brief = film["ad"]

@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/films.css">
   <link rel="stylesheet" href="/static/batch.css">
   <link rel="stylesheet" href="/static/campaign.css">
+  <link rel="stylesheet" href="/static/remix.css">
 </head>
 <body>
   <div class="app">
@@ -67,6 +68,11 @@
       <!-- Tạo video -->
       <section class="view" id="view-tao" aria-labelledby="h-tao">
         <h1 id="h-tao" class="title">Hôm nay làm video gì?</h1>
+        <div class="seg tao-mode" id="tao-mode" role="radiogroup" aria-label="Cách làm video">
+          <button type="button" role="radio" data-mode="new" aria-checked="true">Tạo từ mô tả</button>
+          <button type="button" role="radio" data-mode="remix" aria-checked="false">Dựng từ video có sẵn</button>
+        </div>
+        <section class="remix" id="remix" aria-label="Dựng từ video có sẵn" hidden></section>
 
         <form class="composer" id="composer" autocomplete="off">
           <label class="sr-only" for="prompt">Mô tả video</label>
@@ -104,6 +110,12 @@
               <button type="button" role="radio" data-count="4" aria-checked="false">4</button>
             </div>
 
+            <button type="button" class="icon-btn cast-btn" id="cast-btn" aria-haspopup="dialog"
+                    title="Thêm nhân vật đã tạo: giữ đúng mặt và giọng">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/></svg>
+              <span class="sr-only">Thêm nhân vật</span>
+              <b class="badge" id="cast-badge" hidden></b>
+            </button>
             <label class="icon-btn" title="Đính kèm ảnh, video, âm thanh, Word, PDF, Excel">
               <input type="file" id="ref-input" multiple hidden
                      accept="image/*,video/*,audio/*,.mkv,.docx,.xlsx,.pptx,.pdf,.txt,.md,.csv,.srt,.doc,.xls,.ppt">
@@ -111,12 +123,17 @@
               <span class="sr-only">Đính kèm</span>
             </label>
 
+            <button type="button" class="btn ghost polish-btn" id="prompt-polish" title="AI viết lại mô tả chuẩn đạo diễn: góc máy, ánh sáng, cảm xúc">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+              <span>Viết cho xịn</span>
+            </button>
             <button type="submit" class="btn primary" id="create-btn">Tạo video</button>
           </div>
         </form>
-        <p class="hint">Câu trong ngoặc kép sẽ được nhân vật nói ra. Ảnh đầu tiên là khung mở đầu.
-          Kéo thả ảnh, video, âm thanh (tối đa 10) hoặc Word, PDF, Excel vào khung; gọi tên bằng [Ảnh 2], [Video 1], [Âm thanh 1].
-          Có tài liệu thì Muse đọc trước rồi lên nội dung.</p>
+        <p class="hint">Câu trong ngoặc kép là lời nhân vật nói. Bấm biểu tượng nhân vật để thêm người, thú cưng hay sản phẩm
+          đã tạo: video giữ đúng mặt, có lời thoại thì giữ cả giọng. Ảnh đầu tiên là khung mở đầu. Kéo thả ảnh, video,
+          âm thanh (tối đa 10) hoặc Word, PDF, Excel vào khung; gọi bằng [Ảnh 2], [Video 1], [Âm thanh 1].
+          <button type="button" class="link-btn" id="prompt-undo" hidden>Trả lại mô tả cũ</button></p>
         <p class="hint long-hint" id="length-hint" aria-live="polite" hidden></p>
 
         <div class="block" id="working-block" hidden>
@@ -245,6 +262,17 @@
         <ul class="batches" id="batches"></ul>
       </section>
 
+      <dialog class="sheet" id="cast-picker" aria-labelledby="cast-picker-title">
+        <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        <div class="form">
+          <h2 id="cast-picker-title">Thêm nhân vật vào video</h2>
+          <p class="hint" id="cast-picker-hint">Chọn tối đa 4. Gọi đúng tên nhân vật trong mô tả, ví dụ: Lan bế Méo ra ban công.</p>
+          <div class="cast-grid" id="cast-grid"></div>
+          <div class="form-actions"><a class="btn ghost" href="#nhan-vat">Tạo nhân vật mới</a>
+            <button class="btn primary" type="button" data-close>Xong</button></div>
+        </div>
+      </dialog>
+
       <dialog class="sheet" id="media-picker" aria-labelledby="picker-title">
         <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
         <div class="form">
@@ -269,6 +297,7 @@
 
         <div class="qc-layout">
           <form class="qc-brief" id="qc-form" novalidate>
+            <button type="button" class="qc-brief-toggle" id="qc-brief-toggle" aria-expanded="false" aria-controls="qc-form">Sửa yêu cầu hoặc tạo chiến dịch mới</button>
             <fieldset class="qc-step">
               <legend><span class="qc-n">1</span>Mục đích</legend>
               <div class="qc-purposes" id="qc-purposes" role="radiogroup" aria-label="Mục đích"></div>
@@ -327,11 +356,13 @@
             </fieldset>
 
             <p class="form-error" id="qc-error" role="alert" hidden></p>
-            <button class="btn primary qc-go" id="qc-go" type="submit">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
-              <span>Phân tích và lên kịch bản</span>
-            </button>
-            <p class="qc-writer" id="qc-writer"></p>
+            <div class="qc-go-bar">
+              <button class="btn primary qc-go" id="qc-go" type="submit">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+                <span>Phân tích và lên kịch bản</span>
+              </button>
+              <p class="qc-writer" id="qc-writer"></p>
+            </div>
           </form>
 
           <section class="qc-board" id="qc-board" aria-label="Kết quả" aria-live="polite"></section>

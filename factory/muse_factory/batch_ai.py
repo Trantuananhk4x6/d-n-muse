@@ -8,14 +8,19 @@ built from its own text, so a document always yields at least one video per item
 from __future__ import annotations
 
 import re
+import subprocess
+from pathlib import Path
 
 from .batch import MAX_REFS
 from .client import ApiError, MuseClient
 from .errors import FactoryError, vi_reason
+from .media import require
 from .writer import _chat
 
 MAX_CHUNK_UNITS = 40      # items per writer call (the browser sends one chunk at a time)
 MAX_POLISH_ROWS = 15
+MAX_LOOKS = 12            # pictures the writer looks at per call (one per row / item)
+LOOK_PX = 768
 _TOKEN = re.compile(r"\[\s*(ảnh|anh|video|âm thanh|am thanh|nhạc|nhac)\s*(\d+)\s*\]", re.I)
 _KIND_VI = {"image": "Ảnh", "video": "Video", "audio": "Âm thanh"}
 _NORM = {"ảnh": "ảnh", "anh": "ảnh", "video": "video", "âm thanh": "âm thanh", "am thanh": "âm thanh",
@@ -50,6 +55,54 @@ CÁC DÒNG:
 Trả về JSON: {{"prompts": [{{"n": 1, "prompt": "..."}}]}}"""
 
 
+def _look(folder: Path, item: dict) -> tuple[str, bytes] | None:
+    """Small JPEG of a tray image (or a video's cover) so the writer can see what it is."""
+    name = item.get("file") if item.get("kind") == "image" else item.get("thumb")
+    if not name or not (folder / name).is_file():
+        return None
+    try:
+        proc = subprocess.run([require("ffmpeg"), "-v", "error", "-i", str(folder / name), "-frames:v", "1",
+                               "-vf", f"scale='min({LOOK_PX},iw)':-2", "-f", "image2pipe", "-c:v", "mjpeg",
+                               "-q:v", "5", "-"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError, FactoryError):
+        proc = None
+    if proc is not None and proc.returncode == 0 and proc.stdout:
+        return "image/jpeg", proc.stdout
+    # no ffmpeg / odd tiny picture: a small image file can still go as it is
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+    path = folder / name
+    if path.suffix.lower() in mime and path.stat().st_size <= 3_500_000:
+        return mime[path.suffix.lower()], path.read_bytes()
+    return None
+
+
+def _looks(groups: list[list[str]], media_index: dict[str, dict] | None,
+           folder: Path | None) -> tuple[list[tuple[str, bytes]], dict[int, int]]:
+    """First picture of each row/item -> (images for the writer, row number -> picture number)."""
+    images: list[tuple[str, bytes]] = []
+    seen: dict[int, int] = {}
+    if not media_index or folder is None:
+        return images, seen
+    for n, ids in enumerate(groups, start=1):
+        if len(images) >= MAX_LOOKS:
+            break
+        for mid in ids:
+            item = media_index.get(str(mid))
+            if item and item.get("kind") in ("image", "video") and (pic := _look(folder, item)):
+                images.append(pic)
+                seen[n] = len(images)
+                break
+    return images, seen
+
+
+def _look_note(seen: dict[int, int]) -> str:
+    if not seen:
+        return ""
+    return ("ẢNH XEM TRƯỚC: các ảnh gửi kèm theo thứ tự là "
+            + ", ".join(f"ảnh thứ {k} = tư liệu đầu của dòng #{n}" for n, k in seen.items())
+            + ". Nhìn kỹ để tả đúng sản phẩm, màu sắc, chất liệu, người, bối cảnh thật trong ảnh.")
+
+
 def _tokens(text: str) -> set[tuple[str, int]]:
     return {(_NORM[m.group(1).lower()], int(m.group(2))) for m in _TOKEN.finditer(text or "")}
 
@@ -75,7 +128,7 @@ def _clean(prompt: str, images: int) -> str:
 
 
 def ideas(client: MuseClient, units: list[dict], brief: str = "", aspect: str = "9:16",
-          duration: int = 10) -> dict:
+          duration: int = 10, media_index: dict[str, dict] | None = None, folder: Path | None = None) -> dict:
     """One chunk of document items -> rows {prompt, media, aspect, duration} (>= 1 per item)."""
     units = [u for u in units if isinstance(u, dict)][:MAX_CHUNK_UNITS]
     if not units:
@@ -87,10 +140,12 @@ def ideas(client: MuseClient, units: list[dict], brief: str = "", aspect: str = 
         items.append(f"#{n}{tag}: {str(u.get('text') or '(chỉ có ảnh)')[:1500]}")
     warning = ""
     by_item: dict[int, list[str]] = {}
+    images, seen = _looks([list(u.get("media") or []) for u in units], media_index, folder)
     try:
         data = _chat(client, IDEAS_PROMPT.format(duration=duration, brief=_brief(brief), aspect=aspect,
                                                  craft=CRAFT.format(duration=duration, aspect=aspect),
-                                                 items="\n".join(items)))
+                                                 items="\n".join(items) + "\n" + _look_note(seen)),
+                     images=images or None)
         for v in data.get("videos") or []:
             try:
                 n, prompt = int(v.get("item")), str(v.get("prompt") or "").strip()
@@ -114,7 +169,7 @@ def ideas(client: MuseClient, units: list[dict], brief: str = "", aspect: str = 
 
 
 def polish(client: MuseClient, rows: list[dict], media_index: dict[str, dict], brief: str = "",
-           aspect: str = "9:16", duration: int = 10) -> dict:
+           aspect: str = "9:16", duration: int = 10, folder: Path | None = None) -> dict:
     """Rewrite up to MAX_POLISH_ROWS prompts. A rewrite that loses or invents a token is
     discarded and the original prompt is kept."""
     rows = [r for r in rows if isinstance(r, dict)][:MAX_POLISH_ROWS]
@@ -133,8 +188,10 @@ def polish(client: MuseClient, rows: list[dict], media_index: dict[str, dict], b
             refs.append(f"[{kind} {counts[kind]}] = {item.get('name') or 'tư liệu'}")
         note = f" (tư liệu: {'; '.join(refs)})" if refs else ""
         items.append(f"#{n}{note}: {str(r.get('prompt') or '').strip()[:2000] or '(trống)'}")
-    data = _chat(client, POLISH_PROMPT.format(brief=_brief(brief), items="\n".join(items),
-                                              craft=CRAFT.format(duration=duration, aspect=aspect)))
+    images, seen = _looks([list(r.get("media") or []) for r in rows], media_index, folder)
+    data = _chat(client, POLISH_PROMPT.format(brief=_brief(brief), items="\n".join(items) + "\n" + _look_note(seen),
+                                              craft=CRAFT.format(duration=duration, aspect=aspect)),
+                 images=images or None)
     new: dict[int, str] = {}
     for p in data.get("prompts") or []:
         try:

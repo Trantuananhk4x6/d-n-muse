@@ -20,12 +20,15 @@ export function h(tag, attrs = {}, ...children) {
 }
 
 export async function api(path, body) {
-  const opts = body === undefined ? {} : {
+  // reads give up after 30 s: one hung request must not freeze the polling loop
+  const opts = body === undefined ? { signal: AbortSignal.timeout(30000) } : {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Studio": "1" },
     body: JSON.stringify(body),
   };
-  const res = await fetch(path, opts);
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (e) { throw new Error(e.name === "TimeoutError" ? "Studio phản hồi chậm, đang thử lại" : "Mất kết nối tới studio"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Lỗi ${res.status}`);
   return data;

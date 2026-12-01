@@ -5,6 +5,7 @@ import { refreshFilms, refreshCharacters } from "./films.js";
 import { refreshSamples } from "./samples.js";
 import { initBatch, loadDraft, refreshMedia } from "./batch.js";
 import { refreshCampaigns } from "./campaign.js";
+import { initRemix } from "./remix.js";
 
 const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "quang-cao", "thu-vien", "tai-khoan"];
 
@@ -17,6 +18,7 @@ const state = {
   refs: [],            // image data URLs
   media: [],           // uploaded videos/audio: {id, kind, name, thumb_url} (busy while uploading)
   docs: [],            // documents: {name, text, chars} (busy while reading)
+  cast: [],            // characters picked from Nhân vật: {id, name, description, face, voice}
   libFilter: "all",
   openBatch: null,
 };
@@ -130,7 +132,8 @@ bindSeg("count", "count");
 const MAX_REFS = 10;   // muse2api: at most 10 images + videos + audio per video
 const DOC_RE = /\.(docx?|xlsx?|pptx?|pdf|txt|md|csv|tsv|srt|vtt|json)$/i;
 const AV_RE = /\.(mp4|mov|webm|m4v|mkv|avi|mp3|wav|m4a|aac|ogg)$/i;
-const refCount = () => state.refs.length + state.media.length;
+const refCount = () => state.refs.length + state.media.length + state.cast.length;   // each character takes >= 1 slot
+const MAX_CAST = 4;
 
 function postRaw(url, file, onProgress) {
   return new Promise((resolve, reject) => {
@@ -213,10 +216,66 @@ function renderRefs() {
     ? h("div", { class: "ref file busy", "data-up": d.name }, h("strong", { text: d.name }), h("span", { text: "Đang đọc…" }))
     : h("div", { class: "ref file", title: d.name }, h("strong", { text: d.name }),
         h("span", { text: `Tài liệu, ${d.chars.toLocaleString("vi-VN")} ký tự` }), drop(state.docs, i)));
-  const all = [...images, ...media, ...docs];
+  const cast = state.cast.map((c, i) => h("div", { class: "ref cast", title: `${c.name}: giữ đúng mặt${c.voice ? " và giọng" : ""}` },
+    c.face ? h("img", { src: c.face, alt: "" }) : h("span", { class: "initial", text: c.name.charAt(0) }),
+    h("span", { class: "tag", text: c.name }), drop(state.cast, i)));
+  const all = [...cast, ...images, ...media, ...docs];
   box.hidden = !all.length;
   box.replaceChildren(...all);
+  const badge = $("#cast-badge");
+  badge.hidden = !state.cast.length;
+  badge.textContent = state.cast.length || "";
 }
+
+// ---- characters from Nhân vật: their face photos (and voice) ride along, locked by name
+async function openCastPicker() {
+  let list = [];
+  try { list = (await api("/api/characters")).characters; } catch (e) { toast(e.message, true); return; }
+  const grid = $("#cast-grid");
+  const render = () => grid.replaceChildren(...(list.length ? list.map((c) => {
+    const on = state.cast.some((x) => x.id === c.id);
+    const face = c.sheet_url || c.photo_urls?.[0] || "";
+    return h("button", { type: "button", class: "cast-card", "aria-pressed": on, onclick: () => {
+      if (on) state.cast = state.cast.filter((x) => x.id !== c.id);
+      else if (state.cast.length >= MAX_CAST) { toast(`Tối đa ${MAX_CAST} nhân vật cho một video`, true); return; }
+      else if (refCount() >= MAX_REFS) { toast(`Đã đủ ${MAX_REFS} tư liệu, bỏ bớt ảnh hoặc video đính kèm`, true); return; }
+      else state.cast.push({ id: c.id, name: c.name, description: c.description || "", face, voice: Boolean(c.voice_url) });
+      render(); renderRefs();
+    } },
+      face ? h("img", { src: face, alt: "", loading: "lazy" }) : h("span", { class: "initial", text: c.name.charAt(0) }),
+      h("strong", { text: c.name }),
+      h("span", { text: [c.voice_url ? "Có giọng" : "", c.busy ? "Đang vẽ góc" : ""].filter(Boolean).join(", ") || " " }));
+  }) : [h("div", { class: "empty" }, h("strong", { text: "Chưa có nhân vật nào" }),
+        "Vào Nhân vật, thêm ảnh người, thú cưng hay sản phẩm rồi quay lại đây.")]));
+  render();
+  $("#cast-picker").showModal();
+}
+$("#cast-btn").addEventListener("click", openCastPicker);
+
+// ---- "Viết cho xịn": the writer (Claude or Muse) rewrites the idea like a director, undo-able
+const castNote = () => (state.cast.length ? `Nhân vật trong video (giữ đúng tên, gọi tên khi họ xuất hiện): ${
+  state.cast.map((c) => c.name + (c.description ? ` (${c.description})` : "")).join(", ")}.` : "");
+$("#prompt-polish").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const before = $("#prompt").value;
+  if (!before.trim() && !state.cast.length && !state.media.length) { $("#prompt").focus(); toast("Viết vài chữ ý tưởng trước đã", true); return; }
+  btn.disabled = true;
+  btn.querySelector("span").textContent = "Đang viết…";
+  try {
+    const r = await api("/api/batches/polish", { rows: [{ prompt: before, media: state.media.map((m) => m.id) }],
+      brief: castNote(), aspect: state.aspect, duration: Math.min(state.duration, 10) });
+    const text = r.prompts?.[0];
+    if (!text || text === before) toast("AI giữ nguyên mô tả này");
+    else {
+      $("#prompt").value = text;
+      const undo = $("#prompt-undo");
+      undo.hidden = false;
+      undo.onclick = () => { $("#prompt").value = before; undo.hidden = true; };
+    }
+  } catch (err) { toast(err.message, true); }
+  finally { btn.disabled = false; btn.querySelector("span").textContent = "Viết cho xịn"; }
+});
+$("#prompt").addEventListener("input", () => { $("#prompt-undo").hidden = true; });
 
 $("#prompt").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("#composer").requestSubmit();
@@ -225,7 +284,7 @@ $("#composer").addEventListener("submit", async (e) => {
   e.preventDefault();
   const prompt = $("#prompt").value.trim();
   const docs = state.docs.filter((d) => !d.busy);
-  if (!prompt && !docs.length) { $("#prompt").focus(); return; }
+  if (!prompt && !docs.length && !state.cast.length) { $("#prompt").focus(); return; }
   if ([...state.media, ...state.docs].some((m) => m.busy)) { toast("Đợi tải tệp đính kèm xong đã.", true); return; }
   const btn = $("#create-btn");
   btn.disabled = true;
@@ -233,6 +292,7 @@ $("#composer").addEventListener("submit", async (e) => {
     const res = await api("/api/quick", { prompt, aspect: state.aspect, duration: state.duration,
                                           count: state.count, images: state.refs,
                                           media: state.media.map((m) => m.id),
+                                          cast: state.cast.map((c) => c.id),
                                           docs: docs.map((d) => ({ name: d.name, text: d.text })) });
     toast(docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
       : res.parts ? `Muse đang chia thành ${res.parts} đoạn. Video sẵn sàng sau khoảng ${res.parts * 2} phút.`
@@ -495,3 +555,4 @@ if (automated) {
     h("a", { href: location.href, target: "_blank", rel: "noopener", text: "127.0.0.1:18620" }),
     " trong Chrome hoặc Edge của bạn, hoặc kéo-thả / dán ảnh (Ctrl+V)."));
 }
+initRemix();

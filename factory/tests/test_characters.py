@@ -91,7 +91,7 @@ class CharacterTest(unittest.TestCase):
         char = self.lib.character(self.char["id"])
         names = [Path(p).name for p in ch.face_refs(self.lib, char, 6)]
         self.assertEqual(names, ["photo1.jpg", "goc-chinh-dien.webp", "goc-nghieng-trai.webp",
-                                 "goc-nghieng-phai.webp", "goc-toan-than.webp"])   # the real photo leads
+                                 "goc-nghieng-phai.webp", "goc-toan-than.webp", "goc-cuoi.webp"])  # real photo leads
         ch.add_photos(self.lib, self.char["id"], [(b"p2", ".jpg")])
         char = self.lib.character(self.char["id"])
         self.assertEqual([Path(p).name for p in ch.face_refs(self.lib, char, 3)],
@@ -100,7 +100,7 @@ class CharacterTest(unittest.TestCase):
         wide = [Path(p).name for p in ch.face_refs(self.lib, char, 3, size="toàn cảnh")]
         self.assertEqual(wide, ["photo1.jpg", "photo2.jpg", "goc-toan-than.webp"])  # wide shot: full body
         out = ch.delete_image(self.lib, self.char["id"], "goc-chinh-dien.webp")
-        self.assertEqual(out["sheet"], "goc-nghieng-trai.webp")
+        self.assertEqual(out["sheet"], "goc-cuoi.webp")            # next angle, still a front view
         self.assertFalse((self.lib.char_dir(self.char["id"]) / "goc-chinh-dien.webp").exists())
 
     def test_cannot_delete_last_image(self) -> None:

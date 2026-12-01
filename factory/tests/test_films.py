@@ -62,10 +62,10 @@ class FilmTest(unittest.TestCase):
         first, second = specs
         self.assertEqual(first.group, "tap01")
         self.assertEqual((first.order, second.order), (1, 2))
-        self.assertIn('THOẠI CHÍNH XÁC (tiếng Việt): Lan nói "Anh tới rồi?"', first.prompt)
+        self.assertIn('THOẠI CHÍNH XÁC (tiếng Việt): chỉ Lan nói "Anh tới rồi?"', first.prompt)
         self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图1], là cùng một người/con vật", first.prompt)
         self.assertIn("không làm đẹp, không trẻ hoá", first.prompt)
-        self.assertIn("Ngoại hình và trang phục cố định: tóc dài, áo dài trắng.", first.prompt)
+        self.assertIn("trang phục cố định cả phim (cùng màu, kiểu, chất liệu ở mọi cảnh): tóc dài, áo dài trắng.", first.prompt)
         self.assertEqual(len(second.images), 3)   # Minh: 2 photos, Lan: 1
         self.assertIn("KHOÁ NHÂN VẬT Minh: giống hệt chủ thể trong [图1][图2]", second.prompt)
         self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图3]", second.prompt)
@@ -112,6 +112,21 @@ class FilmTest(unittest.TestCase):
         self.assertEqual((specs[5].chain, specs[5].after), (False, ""))
         film = self.long_take(False, ["Quán cà phê"] * 7)
         self.assertEqual(chain_flags(self.lib, film, film["episodes"][0]["scenes"]), [False] + [True] * 6)
+
+    def test_new_shot_size_is_a_cut_not_a_chained_continuation(self) -> None:
+        film = self.long_take(False, ["Văn phòng"] * 4)
+        scenes = film["episodes"][0]["scenes"]
+        for scene, size in zip(scenes, ["cận cảnh", "toàn cảnh", "flycam", "cận đồ vật (insert)"]):
+            scene["size"] = size
+        film = self.lib.save_film(film)
+        scenes = film["episodes"][0]["scenes"]
+        # close-up -> wide would race the camera out of the last frame; wide -> flycam continues; insert is fresh
+        self.assertEqual(chain_flags(self.lib, film, scenes), [False, False, True, False])
+        self.assertEqual(join_plan(self.lib, film, scenes)[0], ["cut", "seamless", "cut"])
+        self.assertEqual(films.episode_title(1, "Tập 1: Văn phòng"), "Tập 1: Văn phòng")
+        self.assertEqual(films.episode_title(2, "tập 02 - Kho cũ"), "Tập 2: Kho cũ")
+        self.assertEqual(films.episode_title(3, "Tập 3"), "Tập 3")
+        self.assertEqual(films.episode_title(4, "Tập thể dục buổi sáng"), "Tập 4: Tập thể dục buổi sáng")
 
     def test_anatomy_wardrobe_and_link_lines(self) -> None:
         film = self.film(chain=False)
@@ -204,6 +219,37 @@ class FilmTest(unittest.TestCase):
         self.assertIn("MẪU PHONG CÁCH: [视频1]", plain.prompt)            # style only, scene's own timing
         self.assertEqual(plain.duration, 10)
 
+    def test_one_fixed_voice_per_character_and_silent_listeners(self) -> None:
+        film = self.film(chain=False)
+        film["identity"] = {"characters": [
+            {"name": "Lan", "look": "cô gái 25 tuổi, áo dài trắng", "voice": "giọng nữ miền Bắc, trong, nói chậm",
+             "cid": self.lan["id"]},
+            {"name": "Minh", "look": "chàng trai 27 tuổi, sơ mi xanh", "cid": self.minh["id"]}], "locations": []}
+        chars = cast_map(self.lib, film)
+        both = {**self.scene(film, 1), "characters": ["Minh", "Lan"], "speaker": "Minh", "dialogue": "Anh đây."}
+        prompt, _ = shot_prompt(self.lib, film, both, chars, keyframe=None, chain=False)
+        self.assertIn('chỉ Minh nói "Anh đây."', prompt)
+        self.assertIn("Lan im lặng, miệng khép", prompt)                 # the listener does not talk
+        minh_voice = films.voice_text(self.lib, film, "Minh", chars)
+        self.assertTrue(minh_voice.startswith("giọng nam"))              # from "chàng trai" in the look
+        self.assertEqual(minh_voice, films.voice_text(self.lib, film, "Minh", chars))   # same every scene
+        self.assertIn(f"GIỌNG Minh (giống hệt mọi cảnh trong phim): {minh_voice}.", prompt)
+        lan = {**both, "speaker": "Lan", "dialogue": "Em đây."}
+        prompt, _ = shot_prompt(self.lib, film, lan, chars, keyframe=None, chain=False)
+        self.assertIn("giọng nữ miền Bắc, trong, nói chậm", prompt)        # the bible's voice wins
+        quiet = {**both, "speaker": "", "dialogue": ""}
+        prompt, _ = shot_prompt(self.lib, film, quiet, chars, keyframe=None, chain=False)
+        self.assertIn("KHÔNG THOẠI: không ai nói", prompt)
+        self.assertIn("trang phục cố định cả phim", prompt)
+
+    def test_identity_keeps_the_first_voice(self) -> None:
+        from muse_factory import identity
+        film = {"identity": None}
+        ident = identity.merge(film, [{"name": "Lan", "look": "cô gái", "voice": "giọng nữ trong"}], [], [])
+        film["identity"] = ident
+        ident = identity.merge(film, [{"name": "Lan", "look": "khác", "voice": "giọng khác"}], [], [])
+        self.assertEqual(ident["characters"][0]["voice"], "giọng nữ trong")
+
     def test_join_plan_reads_like_an_editor(self) -> None:
         film = self.long_take(True, ["Quán cà phê", "Quán cà phê", "Bờ hồ, hoàng hôn", "Bờ hồ, đêm"])
         scenes = film["episodes"][0]["scenes"]
@@ -269,6 +315,10 @@ class FilmTest(unittest.TestCase):
         self.assertEqual(specs[take].group, "")
         self.assertEqual((specs[take].after, specs[take].chain), (specs[base].after, specs[base].chain))
         self.assertIn("PHIÊN BẢN 2", specs[take].prompt)
+        body, _sep, rules = specs[take].prompt.rpartition("\n\n")
+        self.assertIn("PHIÊN BẢN 2", body)                       # before the hard-constraints paragraph
+        self.assertNotIn("PHIÊN BẢN", rules)
+        self.assertIn("Minh chạy tới. MÁY QUAY", specs[base].prompt)   # shot text always ends a sentence
         add_take(self.lib, film["id"], sid)
         add_take(self.lib, film["id"], sid)
         with self.assertRaises(films.FactoryError):

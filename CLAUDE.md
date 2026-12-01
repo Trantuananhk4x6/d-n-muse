@@ -19,7 +19,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `Runner` thread per batch sharing `Slots`; `mf studio --lan` (studio-lan.bat) binds 0.0.0.0: wifi guests
   need `/?key=<output/lan-key.txt>` once (cookie `studio_key`), loopback keeps the Host check; front end in `web/` (vanilla JS, Vietnamese copy, Be Vietnam Pro)
 - `library.py` JSON store for characters/films (output/characters, output/films), `new_id`
-- `characters.py` faces -> 4 angles via Muse images (`make_angles`, `face_refs(size=)` real photo first), voice lock (`set_voice`, `voice_from_clip`, `voice_ref`)
+- `characters.py` faces -> 8 angles via Muse images (`make_angles(qc=)` redraws an angle until faceqc scores it
+  as the same person, `ANGLE_TRIES`, angle `score`), `analyze_character` -> `faces.analyze` (faceqc /detect + /crop:
+  subject = face recurring across photos or user pick, crops `mat-N`/`vai-N`, candidates, warnings; no human face ->
+  untouched), `face_refs(size=)` crops first then angles scoring >= `faces.LOOSE`; voice lock (`set_voice`, `voice_from_clip`, `voice_ref`).
+  `films.make_keyframes(score=)` redraws drifted keyframes (`likeness.image_people_score`, `KEYFRAME_TRIES`)
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
@@ -29,6 +33,12 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   auto|ep1|ep2|ep3|ep5|custom (auto = Muse `plan` via `writer.normalize_plan`); writer chunks outlines (12 eps)
   and scenes (12), tops up short answers, `write_script(resume=True)`; `_chat` retries transient errors
   (`errors.is_transient`, `RETRY_DELAYS`, patch `writer._sleep` in tests); `errors.vi_reason` = Vietnamese text
+- Voice/speaker: `films.voice_text` = one fixed voice per character (cast `voice_desc` > identity `voice` from
+  the bible/analysis > `VOICE_BANK` by gender words + name hash); dialogue line names the only speaker, others silent;
+  scenes without dialogue get "KHÔNG THOẠI"; writer rule: one speaker per shot
+- `campaign.py` (Quảng cáo): `FRAMES`/`PURPOSE_FRAMES` give every shot a fixed framing (no-people framings drop NV
+  refs); headlines are printed by ffmpeg (`add_title`, raw kept, `retitle` on save), never drawn by Muse;
+  `render_image` sends an Idempotency-Key and waits out 429/transient errors on the same task
 - `ads.py` ad mode: `clean_brief`, `write_ads` (one episode per hook variant, scene `beat`/`product`),
   `product_lines` (product photo lock); film kind "ad", post `cta_card` -> `media.finish_video(cta=...)`
 - `qc.py` clip QC + `likeness.py` face score (`Studio._verify` = `qc.check` then `likeness.check_clip`): black/frozen/too-short
@@ -39,6 +49,12 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)
   -> `shot_prompt` (tags -> [图N] in role order + likeness locks) -> `render_image` (Studio pool, one per slot)
   or `video_specs` (batch `qc-<id>`); stored in output/quang-cao/<id>/campaign.json
+- `remix.py` Tạo video > "Dựng từ video có sẵn" (web/remix.js|css, `#tao-mode` switch): source video stays the
+  backbone and keeps its sound; items = cover (picture replaced, original audio continues) | insert, kind ai
+  (Muse clip, batch `dl-<id>`) | asset (user's tray picture/clip, tags TL1..). `analyse` (preview, frames, cuts,
+  `detect_pauses`), `plan` (writer sees frames) / `fallback_plan`, `clean_items` (frame grid, no overlaps),
+  `timeline` + `assemble` (pieces H.264+PCM .mov cached by content, concat, loudnorm); Studio `_remix_assemble`
+  runs from `_work`; stored in output/dung-lai/<id>/project.json
 - `heal.py` self-healing: Muse refusals -> `soften` (writer rewrite keeping tokens, rule fallback), runner retries
   softer; `Studio._revive` re-queues revivable failed clips (`REVIVE_ROUNDS`) before assembling
 - Speed: `Studio.capacity()` (slots = healthy accounts x `Settings.jobs_per_account`), `_lane`/`_hold` give chat/image
@@ -53,6 +69,12 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `plan_segments` <=10 s snapped to cuts, thumb + contact sheet), `style_text`/`style_segments` for films,
   `remake_specs` (segment = `[视频1]`, faces `[图N]`, batch `tt-<sample>-<n>`, group `ban-moi`)
 - Tests: `factory/tests/` (+ `test_studio.py`) with `fake_server.py` (prompt keywords REFUSE/FLAKY/QUOTA/LOST script failures)
+
+- Joins between 10 s clips: `films.chain_flags` chains only same place AND same shot-size family (`same_framing`,
+  `FRAMING`); a new angle is a straight cut. `media.last_frame` = hand-over frame before the eased/frozen tail
+  (`handover_tail`), and `assemble` cuts the clip at that same frame for "seamless" joins, drops `PICKUP_FRAMES`
+  of the next clip; `JOIN_SECONDS` seamless 0.083 / cut 0.125 / scene 1.0; `runner.join_groups` passes chained
+  joins to `join_clips(joins=)`; `films.episode_title` strips a doubled "Tập N:"
 
 ## Rules
 - Film batches never use `join_groups`; `Studio._produce` -> `films.produce_film`.

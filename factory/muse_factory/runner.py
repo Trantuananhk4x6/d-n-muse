@@ -301,7 +301,9 @@ def join_groups(settings: Settings, store: Store, batch: str, log: Log = print,
         if dest.is_file() and dest.stat().st_mtime >= max(c.stat().st_mtime for c in clips):
             made.append(dest)
             continue
-        join_clips(clips, dest, rows[0].spec.aspect, loudnorm=loudnorm)
+        chained = ["seamless" if r.spec.chain else "cut" for r in rows[1:]]
+        join_clips(clips, dest, rows[0].spec.aspect, loudnorm=loudnorm,
+                   joins=chained if "seamless" in chained else None)
         log(f"★ Nhóm {name}: nối {len(clips)} clip → {dest}")
         made.append(dest)
     return made

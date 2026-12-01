@@ -108,6 +108,27 @@ function face(c, size = "") {
 
 const charPost = async (c, verb, body, msg) => { const r = await post(`/api/characters/${c.id}/${verb}`, body, msg); refreshCharacters(true); return r; };
 
+// SFace cosine from faceqc: >= 0.36 same person (faces.MATCH), >= 0.28 close (faces.LOOSE)
+const likeness = (s) => s == null ? null : s >= 0.5 ? ["Rất giống", "good", "✓"] : s >= 0.36 ? ["Giống", "good", "✓"]
+  : s >= 0.28 ? ["Hơi khác", "ok", "~"] : ["Không giống, không dùng làm mẫu", "bad", "✕"];
+
+function faceSection(c) {
+  const f = c.face || {};
+  if (f.status === "offline") return h("p", { class: "face-note", text: "Bộ kiểm tra khuôn mặt chưa chạy, chưa phân tích được ảnh." });
+  if (f.status === "no-face") return h("p", { class: "face-note", text: "Không thấy mặt người trong ảnh: giữ nguyên ảnh gốc (con vật, đồ vật vẫn dùng được)." });
+  if (!f.human) return null;
+  const pick = f.candidates?.length ? h("div", { class: "face-pick" },
+    h("span", { text: `Ai là ${c.name}? Bấm đúng mặt:` }),
+    h("div", { class: "face-cands" }, f.candidates.map((x) => h("button", { type: "button", class: "face-cand",
+      "aria-pressed": x.chosen, title: `Ảnh ${x.photo + 1}`,
+      onclick: () => !x.chosen && charPost(c, "analyze", { photo: x.photo, face: x.face }, `Đã chọn khuôn mặt của ${c.name}`) },
+      h("img", { src: x.url, alt: `Khuôn mặt trong ảnh ${x.photo + 1}`, loading: "lazy" }))))) : null;
+  const tips = (f.warnings || []).map((w) => h("li", { text: w }));
+  return h("div", { class: "face-box" },
+    tips.length ? h("ul", { class: "face-tips" }, tips) : h("p", { class: "face-note ok", text: "Đã cắt riêng khuôn mặt từ ảnh gốc để giữ đúng mặt." }),
+    pick);
+}
+
 function characterCard(c) {
   const state = c.busy ? `Đang vẽ các góc ${c.sheet_progress || ""}`.trim()
     : c.sheet_status === "failed" ? "Chưa vẽ được góc, thử lại"
@@ -131,15 +152,20 @@ function characterCard(c) {
   const voiceDesc = h("input", { class: "char-voice-desc", "aria-label": "Mô tả giọng", value: c.voice_desc || "",
     placeholder: "Giọng nữ trầm, miền Bắc…", onchange: (e) => charPost(c, "save", { voice_desc: e.target.value }, "Đã lưu") });
   const images = c.images || [];
+  // the head-and-shoulders crop shows the character alone; else the first photo
+  const cover = images.find((i) => i.crop && i.name.startsWith("vai-"))?.url || c.photo_urls?.[0] || c.sheet_url;
   return h("article", { class: "char-card" },
     h("div", { class: "char-portrait" + (c.busy ? " learning" : "") },
-      (c.photo_urls?.[0] || c.sheet_url) ? h("img", { src: c.photo_urls?.[0] || c.sheet_url, alt: `Chân dung ${c.name}`, loading: "lazy" }) : null,
+      cover ? h("img", { src: cover, alt: `Chân dung ${c.name}`, loading: "lazy" }) : null,
       h("span", { class: "char-name", text: c.name })),
     h("div", { class: "char-body" },
       h("ul", { class: "char-strip", "aria-label": "Ảnh tham chiếu" }, images.map((img) =>
-        h("li", { class: img.angle ? "angle" : "" },
+        h("li", { class: img.angle ? "angle" : img.crop ? "crop" : "" },
           h("img", { src: img.url, alt: img.label, loading: "lazy" }),
           h("span", { text: img.label }),
+          likeness(img.score) ? h("em", { class: `match ${likeness(img.score)[1]}`,
+            title: `${likeness(img.score)[0]} (điểm ${img.score})`, "aria-label": likeness(img.score)[0],
+            text: likeness(img.score)[2] }) : null,
           images.length > 1 ? h("button", { type: "button", class: "strip-x", "aria-label": `Xoá ảnh ${img.label}`,
             onclick: () => confirm("Xoá ảnh này?") && charPost(c, "image-delete", { name: img.name }, "Đã xoá ảnh") }, "×") : null))),
       h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : !c.busy && images.some((i) => i.angle) ? " ok" : ""),
@@ -147,8 +173,11 @@ function characterCard(c) {
       h("div", { class: "char-actions" },
         h("button", { class: "btn sm primary", type: "button", disabled: c.busy,
           text: c.sheet_status === "failed" ? "Thử lại" : images.some((i) => i.angle) ? "Vẽ lại các góc" : "Tạo nhiều góc",
-          onclick: () => charPost(c, "angles", {}, "Muse đang vẽ chính diện, hai bên nghiêng và toàn thân") }),
-        h("label", { class: "btn sm" }, addInput, "Thêm ảnh")),
+          onclick: () => charPost(c, "angles", {}, "Muse đang vẽ 8 góc; góc nào chưa giống sẽ tự vẽ lại") }),
+        h("label", { class: "btn sm" }, addInput, "Thêm ảnh"),
+        h("button", { class: "btn sm ghost", type: "button", text: "Phân tích lại mặt", disabled: c.busy,
+          onclick: () => charPost(c, "analyze", {}, "Đã phân tích lại ảnh") })),
+      faceSection(c),
       desc,
       h("section", { class: "voice", "aria-label": "Giọng nói" },
         h("div", { class: "voice-head" }, svg(ICON.voice), h("strong", { text: c.voice_url ? "Giọng đã khoá" : "Chưa khoá giọng" }),

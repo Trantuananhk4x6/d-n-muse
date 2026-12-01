@@ -62,6 +62,8 @@ RULES = """Quy tắc phim ngắn ăn khách (bắt buộc):
   cảnh nào bỏ đi mà truyện vẫn hiểu được thì không viết.
 - Đổi thời gian hay nơi chốn phải có lý do và người xem nhận ra ngay (trời tối dần, đồng hồ, biển tên, nhân vật bước ra cửa).
 - Thoại ngắn, tự nhiên, có ẩn ý, tối đa 18 từ mỗi câu để nói xong trước khi cắt. Thể hiện bằng hành động, ít kể lể.
+- Mỗi cảnh tối đa MỘT người nói, "speaker" ghi đúng tên nhân vật đó. Đối đáp thì tách thành các cảnh nối tiếp
+  (cảnh – phản cảnh), người nói thấy rõ mặt trong khung; người còn lại chỉ nghe và phản ứng.
 - Mỗi cảnh là MỘT cú máy liên tục ≤ 10 giây. Xen kẽ cỡ cảnh (toàn, trung, cận, đặc tả), không lặp một cỡ quá 2 lần liền.
 - Mỗi cảnh trọn MỘT hành động nhỏ làm xong trong thời lượng của nó: thấy rõ lúc bắt đầu và lúc xong, kết ở một nhịp
   tự nhiên (ánh nhìn, phản ứng, đặt đồ xuống). Việc dài hơn 10 giây thì tách thành nhiều cảnh liền nhau.
@@ -126,7 +128,7 @@ Nhân vật có sẵn (giữ đúng tên):
 {rules}
 Trả về JSON:
 {{"logline": "1 câu", "world": "bối cảnh chung, thời đại, địa điểm chính",
- "characters": [{{"name": "...", "role": "vai trò", "want": "khao khát", "secret": "bí mật", "look": "giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định cụ thể (chất vải, màu, kiểu dáng) — cố định suốt phim"}}],
+ "characters": [{{"name": "...", "role": "vai trò", "want": "khao khát", "secret": "bí mật", "look": "giới tính, tuổi, khuôn mặt, kiểu tóc, vóc dáng, TRANG PHỤC mặc định cụ thể (chất vải, màu, kiểu dáng) — cố định suốt phim", "voice": "giọng cố định suốt phim: nam/nữ, tuổi, âm sắc, vùng miền, tốc độ"}}],
  "locations": [{{"name": "tên ngắn, ví dụ Phòng trọ Khang", "look": "không gian, đồ đạc chính, màu tường/sàn, ánh sáng chủ đạo — cố định"}}],
  "episodes": [{{"n": 1, "title": "...", "hook": "cú giật 3 giây đầu", "beats": "diễn biến chính 2-3 câu", "twist": "cú lật", "cliffhanger": "cảnh kết treo"}}]}}
 Trong "episodes" chỉ lập dàn ý cho tập 1 đến tập {upto} (các tập sau sẽ lập ở lượt khác), nhưng cốt truyện tổng phải đủ cho {total} tập.{auto}"""
@@ -294,14 +296,17 @@ RETRY_DELAYS = (15.0, 45.0)   # Muse overloaded / first-token timeout: wait, the
 _sleep = time.sleep
 
 
-def _chat(client: MuseClient, prompt: str, tries: int = 2) -> dict:
+def _chat(client: MuseClient, prompt: str, tries: int = 2,
+          images: list[tuple[str, bytes]] | None = None) -> dict:
     """One JSON answer from Muse. A malformed answer is asked again once; an overloaded or
-    timed-out Muse is retried after RETRY_DELAYS. Errors come out in plain Vietnamese."""
+    timed-out Muse is retried after RETRY_DELAYS. Errors come out in plain Vietnamese.
+    images = [(media_type, bytes)] the writer looks at (optional)."""
     last: Exception | None = None
     bad_json, waits = 0, list(RETRY_DELAYS)
     while True:
         try:
-            return extract_json(client.chat(prompt, SYSTEM))
+            raw = client.chat(prompt, SYSTEM, images=images) if images else client.chat(prompt, SYSTEM)
+            return extract_json(raw)
         except FactoryError as exc:
             last, bad_json = exc, bad_json + 1
             if bad_json >= tries:
