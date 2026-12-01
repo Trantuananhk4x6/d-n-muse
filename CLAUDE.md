@@ -24,6 +24,13 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   subject = face recurring across photos or user pick, crops `mat-N`/`vai-N`, candidates, warnings; no human face ->
   untouched), `face_refs(size=)` crops first then angles scoring >= `faces.LOOSE`; voice lock (`set_voice`, `voice_from_clip`, `voice_ref`).
   `films.make_keyframes(score=)` redraws drifted keyframes (`likeness.image_people_score`, `KEYFRAME_TRIES`)
+  `films.photo_keyframe` (scene action `keyframe-photo`, "Ảnh thật làm khung") opens a scene on the character's own
+  best solo photo cut by `faces.frame_rect` (analysis rows keep `box`/`img`/`others`): Muse animates the real face,
+  far closer than a drawn still (SFace ignores weight/age). `likeness._scan_size` shrinks images to 640 px before
+  scoring and faceqc retries at `DETECT_SIDE`: YuNet misses faces > ~450 px. `films.FACE_REFS` = 4 refs per person
+- Face lock: `films.keyframe_todo` (people + new shot + not done) -> `Studio._face_lock` draws those keyframes
+  (2 parallel) before `render_film`/`redo_stale`/scene redo render (`FACE_LOCK` status, `film.face_lock=False` off);
+  `shot_prompt` puts the cast block first, `outfit_only` (photos carry the face), KHÔNG TRỘN MẶT for 2+ people
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
@@ -36,9 +43,18 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Voice/speaker: `films.voice_text` = one fixed voice per character (cast `voice_desc` > identity `voice` from
   the bible/analysis > `VOICE_BANK` by gender words + name hash); dialogue line names the only speaker, others silent;
   scenes without dialogue get "KHÔNG THOẠI"; writer rule: one speaker per shot
+- Voice lock: `films.voice_pilots` = per speaker without a voice, the pilot job (first unchained line, alone if
+  possible); their other lines get `after=pilot` (`JobSpec.spec_hash` ignores `after` without `chain`).
+  `Studio._lock_voices` (verify hook + render/redo-stale) -> `films.capture_voice` -> film["voices"],
+  films/<fid>/giong/; re-syncs so waiting lines carry [音频1] (`speaker_voice`: own voice > film voice).
+  Listeners get an over-the-shoulder line (mouth hidden); speaker position from the shot (bên trái/phải)
 - `campaign.py` (Quảng cáo): `FRAMES`/`PURPOSE_FRAMES` give every shot a fixed framing (no-people framings drop NV
   refs); headlines are printed by ffmpeg (`add_title`, raw kept, `retitle` on save), never drawn by Muse;
   `render_image` sends an Idempotency-Key and waits out 429/transient errors on the same task
+- `voicematch.py`: Muse ignores [音频1] (99 Hz voice came back 123-162 Hz); `films.produce_episode` pitch-shifts
+  each line to its speaker's reference (`films._voice_target` = `speaker_voice`, pilot clip skipped) with
+  rubberband formant=preserved when > `TOLERANCE` off; pitch cached in `<clip>.pitch`, output `clips/giong/`.
+  Muse's text "hết lượt tạo video trong 24 giờ" = WAIT_QUOTA (daily limit), never a refusal to soften
 - `ads.py` ad mode: `clean_brief`, `write_ads` (one episode per hook variant, scene `beat`/`product`),
   `product_lines` (product photo lock); film kind "ad", post `cta_card` -> `media.finish_video(cta=...)`
 - `qc.py` clip QC + `likeness.py` face score (`Studio._verify` = `qc.check` then `likeness.check_clip`): black/frozen/too-short
@@ -73,7 +89,7 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Joins between 10 s clips: `films.chain_flags` chains only same place AND same shot-size family (`same_framing`,
   `FRAMING`); a new angle is a straight cut. `media.last_frame` = hand-over frame before the eased/frozen tail
   (`handover_tail`), and `assemble` cuts the clip at that same frame for "seamless" joins, drops `PICKUP_FRAMES`
-  of the next clip; `JOIN_SECONDS` seamless 0.083 / cut 0.125 / scene 1.0; `runner.join_groups` passes chained
+  of the next clip; `JOIN_SECONDS` seamless 0.083 / cut = one frame (hard cut; any xfade under one frame truncates the video) / scene 1.0; `runner.join_groups` passes chained
   joins to `join_clips(joins=)`; `films.episode_title` strips a doubled "Tập N:"
 
 ## Rules

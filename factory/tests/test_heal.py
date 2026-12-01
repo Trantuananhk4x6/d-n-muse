@@ -23,6 +23,8 @@ class HealTest(unittest.TestCase):
 
     def test_classes(self) -> None:
         self.assertTrue(is_refusal("模型未生成媒体，仅返回文本: no"))
+        # a used-up account answers in text too: wait for quota, never "soften" the prompt
+        self.assertFalse(is_refusal("模型未生成媒体，仅返回文本: tài khoản đã hết lượt tạo video trong 24 giờ qua"))
         self.assertTrue(revivable("等待生成超时"))
         self.assertTrue(revivable("模型未生成媒体"))
         self.assertFalse(revivable("图片格式无效"))

@@ -47,6 +47,12 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(a.spec_hash(), b.spec_hash())
         self.assertNotEqual(a.spec_hash(), c.spec_hash())
 
+    def test_hash_ignores_a_plain_wait_but_not_a_chain(self) -> None:
+        from dataclasses import replace
+        a = load_jobs(write_csv("id,prompt\nx,cat\n"))[0]
+        self.assertEqual(replace(a, after="voice-pilot").spec_hash(), a.spec_hash())   # same video, just later
+        self.assertNotEqual(replace(a, after="prev", chain=True).spec_hash(), a.spec_hash())
+
 
 class ClassifyTest(unittest.TestCase):
     def test_known_messages(self) -> None:
@@ -54,6 +60,10 @@ class ClassifyTest(unittest.TestCase):
             "没有可用账号，请先在管理页面导入 cookie": Verdict.FATAL,
             "HTTP 401: API key 无效": Verdict.FATAL,
             "账号额度不足": Verdict.WAIT_QUOTA,
+            # Muse answers in words when the account's daily videos are used up (2026-12-01)
+            "任务异常: 模型未生成媒体，仅返回文本: Video này chưa làm được, Thomas ạ, tài khoản đã hết lượt "
+            "tạo video trong 24 giờ qua nên mình không thể thử lại ngay được.": Verdict.WAIT_QUOTA,
+            "模型未生成媒体，仅返回文本: You've reached your daily limit for videos.": Verdict.WAIT_QUOTA,
             "模型未生成媒体，仅返回文本: no": Verdict.REJECTED,
             "等待生成超时，未出现新的生成结果": Verdict.RETRY,
             "页面网关连接超时 (Connecting...)": Verdict.RETRY,

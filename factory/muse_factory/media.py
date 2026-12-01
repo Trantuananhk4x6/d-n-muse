@@ -39,8 +39,9 @@ MAX_EASE = 0.75         # trim at most this much of a speed ramp from either end
 MIN_MOTION = 0.8        # clips calmer than this (mean luma change per frame) are left alone
 COLOR_STRENGTH = 0.7    # how far a clip is pulled toward its location's look
 # seamless: the frames already match, 2 frames of blend only hide leftover grain/colour; cut: a new
-# angle in the same place is an editor's straight cut (a long dissolve there ghosts the actor twice)
-JOIN_SECONDS = {"seamless": 0.083, "cut": 0.125, "scene": 1.0}
+# angle in the same place is an editor's hard cut (3 blended frames ghosted both shots): 0 = the
+# one-frame minimum below, which shows no blended frame while the sound gets a click-free micro fade
+JOIN_SECONDS = {"seamless": 0.083, "cut": 0.0, "scene": 1.0}
 PICKUP_FRAMES = 2       # a chained clip repeats its start image for a frame or two: pick up after them
 MIN_KEEP = 3.0          # every shot stays on screen at least this long after trims...
 MAX_TRIM_SHARE = 0.2    # ...and trims never remove more than this share of it
@@ -377,7 +378,9 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
     specs: list[tuple[str, float]] = []
     for i in range(1, len(parts)):
         want, how = (JOIN_SECONDS.get(joins[i - 1], 1.0), "fade") if smart else (fade, kind or "fade")
-        specs.append((how, round(min(want, lengths[i - 1] / 4, lengths[i] / 4), 3)))
+        # never under one frame: a shorter xfade ends the video after the first clip (audio runs on)
+        frame = round(1 / fps + 0.0005, 3)
+        specs.append((how, max(frame, round(min(want, lengths[i - 1] / 4, lengths[i] / 4), 3))))
     dest.parent.mkdir(parents=True, exist_ok=True)
     if kind is None or len(parts) == 1:
         concat_files(parts, dest, loudnorm)

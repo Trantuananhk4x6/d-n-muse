@@ -54,6 +54,35 @@ class FilmTest(unittest.TestCase):
     def scene(self, film: dict, n: int) -> dict:
         return film["episodes"][0]["scenes"][n]
 
+    # ---- face lock: new shots with people start from a checked still
+    def test_keyframe_todo_picks_unrendered_new_shots_with_people(self) -> None:
+        film = films.ensure_scene_ids(self.lib, self.film(chain=True))
+        first, second = (s["id"] for s in film["episodes"][0]["scenes"])
+        self.assertEqual(films.keyframe_todo(self.lib, film, set()), [first])      # the second one is chained
+        self.assertEqual(films.keyframe_todo(self.lib, film, {films.base_job(1, self.scene(film, 0))}), [])
+        self.assertEqual(films.keyframe_todo(self.lib, {**film, "chain": False}, set()), [first, second])
+        self.assertEqual(films.keyframe_todo(self.lib, {**film, "face_lock": False}, set()), [])
+
+    def test_face_photos_leave_only_the_clothes_in_the_look(self) -> None:
+        look = "Nam, 27 tuổi, mặt gầy, kính gọng đen. Trang phục: áo hoodie xám, quần kaki be; dáng mảnh"
+        self.assertEqual(films.outfit_only(look), "Trang phục: áo hoodie xám, quần kaki be")
+        self.assertEqual(films.wear_in_shot("Lan (áo dài trắng, kính gọng đen) cười. Minh (35 tuổi) đi.", ["Lan", "Minh"]),
+                         "Lan (áo dài trắng) cười. Minh đi.")       # photos give the face, text gives the clothes
+        self.assertEqual(films.wear_in_shot("Lan mặc áo dài, đeo kính gọng đen cũ, ngồi xuống.", ["Lan"]),
+                         "Lan mặc áo dài, ngồi xuống.")
+        from muse_factory.writer import PHOTO_NOTE, _cast
+        self.assertIn(f"- Lan ({PHOTO_NOTE}): tóc dài, áo dài trắng", _cast(self.lib, self.film(chain=False))[2])
+        prompt = scene_specs(self.lib, self.film(chain=False))[1].prompt
+        self.assertIn("KHÔNG TRỘN MẶT: Minh, Lan là 2 người khác nhau", prompt)
+        self.assertLess(prompt.index("KHOÁ NHÂN VẬT"), prompt.index("CẢNH:"))    # who is who comes first
+
+    def test_a_shot_starting_on_a_picture_keeps_the_clothes_in_it(self) -> None:
+        second = scene_specs(self.lib, self.film(chain=True))[1].prompt      # continues from Lan's scene
+        self.assertIn("Trang phục giữ đúng như Lan đang mặc trong [图1]", second)
+        self.assertNotIn("cố định cả phim (cùng màu, kiểu, chất liệu ở mọi cảnh): tóc dài", second)
+        fresh = scene_specs(self.lib, self.film(chain=False))[1].prompt      # a new shot: the written look
+        self.assertIn("cố định cả phim (cùng màu, kiểu, chất liệu ở mọi cảnh): tóc dài, áo dài trắng", fresh)
+
     # ---- scene prompts / specs
     def test_scene_prompts_carry_faces_dialogue_and_groups(self) -> None:
         specs = scene_specs(self.lib, self.film(chain=False))
@@ -457,6 +486,39 @@ def make_clip(path: Path, seconds: float = 2) -> Path:
                     f"sine=frequency=440:duration={seconds}", "-pix_fmt", "yuv420p", "-shortest", str(path)],
                    check=True, capture_output=True)
     return path
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class VoiceLockTest(unittest.TestCase):
+    """Khoá giọng: a speaker's first line alone sets the voice every later line of theirs carries."""
+
+    def test_later_lines_wait_for_the_pilot_then_carry_its_voice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+            film = new_film(lib, {"title": "Giọng", "episodes": 1, "scenes": 3, "chain": False})
+            ep = clean_episode({"title": "Một", "scenes": [
+                {"shot": "Lan và Minh ở quán", "characters": ["Lan", "Minh"], "speaker": "Lan", "dialogue": "Chào"},
+                {"shot": "Lan một mình", "characters": ["Lan"], "speaker": "Lan", "dialogue": "Ổn mà"},
+                {"shot": "Minh cười", "characters": ["Minh"], "speaker": "Minh", "dialogue": "Ừ"}]},
+                {"lan": "Lan", "minh": "Minh"}, 1)
+            film = lib.update_film(film["id"], episodes=[ep])
+            jobs = [films.base_job(1, s) for s in ep["scenes"]]
+            self.assertEqual(films.voice_pilots(lib, film), {"lan": jobs[1], "minh": jobs[2]})   # Lan alone
+            specs = {s.job_id: s for s in scene_specs(lib, film)}
+            self.assertEqual(specs[jobs[0]].after, jobs[1])           # waits for Lan's voice
+            self.assertEqual((specs[jobs[1]].after, specs[jobs[2]].after), ("", ""))
+            self.assertEqual(specs[jobs[0]].spec_hash(), JobSpec(**{**specs[jobs[0]].__dict__, "after": ""}).spec_hash())
+
+            clip = make_clip(root / f"{jobs[1]}.mp4")
+            film = films.capture_voice(lib, film["id"], "Lan", clip, jobs[1])
+            self.assertEqual(films.voice_pilots(lib, film), {"minh": jobs[2]})
+            first = {s.job_id: s for s in scene_specs(lib, film)}[jobs[0]]
+            self.assertEqual(first.after, "")
+            self.assertTrue(first.images[-1].endswith(".mp3"))           # [音频1] = Lan's locked voice
+            self.assertIn("KHOÁ GIỌNG Lan", first.prompt)
+            self.assertIn("máy quay qua vai: Minh quay nghiêng", first.prompt)   # the listener's mouth is hidden
+            self.assertEqual(films.voice_pilots(lib, {**film, "voice_lock": False}), {})
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")

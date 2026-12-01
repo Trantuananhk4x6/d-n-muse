@@ -42,7 +42,9 @@ SYSTEM = ("You rewrite AI video prompts that a video model refused. Keep the sam
 
 
 def is_refusal(message: str | None) -> bool:
-    return bool(_REFUSAL.search(message or ""))
+    """Muse declined the content (softening may help); a used-up account also answers in text
+    instead of media, but that is a quota wait, not a refusal."""
+    return bool(_REFUSAL.search(message or "")) and classify(message or "") is not Verdict.WAIT_QUOTA
 
 
 def revivable(message: str | None) -> bool:

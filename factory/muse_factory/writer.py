@@ -64,6 +64,8 @@ RULES = """Quy tắc phim ngắn ăn khách (bắt buộc):
 - Thoại ngắn, tự nhiên, có ẩn ý, tối đa 18 từ mỗi câu để nói xong trước khi cắt. Thể hiện bằng hành động, ít kể lể.
 - Mỗi cảnh tối đa MỘT người nói, "speaker" ghi đúng tên nhân vật đó. Đối đáp thì tách thành các cảnh nối tiếp
   (cảnh – phản cảnh), người nói thấy rõ mặt trong khung; người còn lại chỉ nghe và phản ứng.
+- Mặt người giữ đúng khi đủ lớn trong khung: tối đa 2 người rõ mặt trong một cảnh (người khác ở hậu cảnh, quay lưng
+  hoặc tách sang cảnh riêng). Cảnh có thoại hay cảm xúc dùng trung cận hoặc cận; toàn cảnh dành cho không gian, người nhỏ.
 - Mỗi cảnh là MỘT cú máy liên tục ≤ 10 giây. Xen kẽ cỡ cảnh (toàn, trung, cận, đặc tả), không lặp một cỡ quá 2 lần liền.
 - Mỗi cảnh trọn MỘT hành động nhỏ làm xong trong thời lượng của nó: thấy rõ lúc bắt đầu và lúc xong, kết ở một nhịp
   tự nhiên (ánh nhìn, phản ứng, đặt đồ xuống). Việc dài hơn 10 giây thì tách thành nhiều cảnh liền nhau.
@@ -265,12 +267,18 @@ def clean_episode(raw: dict, cast_names: dict[str, str], number: int) -> dict:
     return episode
 
 
+# a cast member with real photos: the picture is the face, so a written face (glasses, age, hair)
+# that differs from it pulls Muse away from the person
+PHOTO_NOTE = "có ảnh thật: mặt, tuổi, kiểu tóc, kính, râu theo ảnh; không tả những thứ đó, chỉ tả trang phục và thần thái"
+
+
 def _cast(lib: Library, film: dict) -> tuple[list[dict], dict[str, str], str]:
     """Cast members + characters of the film's identity bible: their names are the only
     names a scene may list, and their fixed looks/outfits are shown to the writer."""
     cast = [lib.character(c) for c in film["cast"] if lib.char_dir(c).exists()]
     names = {c["name"].lower(): c["name"] for c in cast}
-    lines = [f"- {c['name']}: {c.get('description') or 'không mô tả'}" for c in cast]
+    lines = [f"- {c['name']} ({PHOTO_NOTE}): {c.get('description') or 'chưa tả trang phục'}" if c.get("photos")
+             else f"- {c['name']}: {c.get('description') or 'không mô tả'}" for c in cast]
     for c in (film.get("identity") or {}).get("characters") or []:
         if c["name"].lower() not in names:
             names[c["name"].lower()] = c["name"]

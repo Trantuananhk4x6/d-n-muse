@@ -41,6 +41,22 @@ class JudgeTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class ScanSizeTest(unittest.TestCase):
+    def test_huge_images_are_shrunk_others_keep_their_size(self) -> None:
+        """A 16:9 two-shot keeps its faces above MIN_FACE_PX (faceqc rescans big portraits itself)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, size in (("wide.webp", "2560x1440"), ("big.webp", "1344x1792"), ("small.jpg", "300x400")):
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=gray:s={size}",
+                                "-frames:v", "1", str(Path(tmp) / name)], check=True)
+            for name, want in (("wide.webp", (1920, 1080)), ("big.webp", (1344, 1792)), ("small.jpg", (300, 400))):
+                out = Path(tmp) / f"{name}.out.jpg"
+                out.write_bytes(likeness._scan_size(Path(tmp) / name))
+                probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                                        "-of", "csv=p=0", str(out)], capture_output=True, text=True).stdout
+                self.assertEqual(tuple(int(v) for v in probe.strip().split(",")), want)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
 class CheckClipTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

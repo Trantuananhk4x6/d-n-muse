@@ -114,7 +114,8 @@ def face_refs(lib: Library, char: dict, count: int = 1, size: str = "") -> list[
     if crops["face"]:
         solo = [r["file"] for r in sorted(analysis.get("photos") or [], key=lambda r: -r["quality"])
                 if r["faces"] == 1 and r["size"]]
-        close = [crops["face"][0], *crops["bust"][:1], by_view.get("chinh-dien"), *crops["face"][1:2],
+        # two different real photos beat one photo twice (face + bust of the same shot)
+        close = [*crops["face"][:2], *crops["bust"][:1], by_view.get("chinh-dien"), *crops["face"][2:3],
                  by_view.get("nghieng-trai"), by_view.get("nghieng-phai"), by_view.get("cuoi"),
                  *crops["bust"][1:2], by_view.get("nua-nguoi"), by_view.get("toan-than"), *solo]
         order = [by_view.get("toan-than"), crops["face"][0], by_view.get("nua-nguoi"), *close] if wide else close

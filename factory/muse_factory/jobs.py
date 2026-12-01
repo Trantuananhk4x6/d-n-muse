@@ -57,6 +57,8 @@ class JobSpec:
         for key in ("after", "chain"):  # absent when unset: keeps hashes of older jobs stable
             if not core[key]:
                 del core[key]
+        if not self.chain:   # only waiting for another job (e.g. its voice): the video itself is the same
+            core.pop("after", None)
         return hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()[:16]
 
     def to_json(self) -> str:

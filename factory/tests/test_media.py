@@ -83,6 +83,12 @@ class ColorOffsetsTest(unittest.TestCase):
         self.assertEqual(color_offsets([], []), [])
 
 
+def video_seconds(path: Path) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=duration",
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True).stdout
+    return float(out.strip())
+
+
 def make_clip(path: Path, size: str, seconds: float, audio: bool, hold: float = 0.0) -> None:
     """testsrc moves every frame; `hold` adds a frozen copy of the first/last frame (like Muse)."""
     vf = f"tpad=start_duration={hold}:start_mode=clone:stop_duration={hold}:stop_mode=clone" if hold else "null"
@@ -202,6 +208,13 @@ class MediaTest(unittest.TestCase):
         short = ClipStats(3.2, 24.0, (6.0,) * 60 + (0.5,) * 17, (120.0, 128.0, 128.0), (0.0, 0.0))
         self.assertAlmostEqual(handover_tail(short), 0.2, delta=0.01)   # never below MIN_KEEP on screen
 
+    def test_hard_cut_keeps_the_whole_picture(self) -> None:
+        clips = [self.clip(f"c{i}", seconds=2) for i in range(3)]
+        out, timeline = assemble(clips, self.root / "final" / "cut.mp4", "9:16", transition="auto",
+                                 joins=["cut", "cut"])
+        self.assertAlmostEqual(timeline[0][1] - timeline[1][0], 1 / 24, delta=0.002)   # one frame, no blend
+        self.assertAlmostEqual(video_seconds(out), timeline[-1][1], delta=0.1)          # was cut after clip 1
+
     def test_auto_joins_blend_per_kind(self) -> None:
         clips = [self.clip(f"j{i}", seconds=3) for i in range(3)]
         out, timeline = assemble(clips, self.root / "final" / "auto.mp4", "9:16", transition="auto",
@@ -224,6 +237,7 @@ class MediaTest(unittest.TestCase):
                                      joins=joins)
         self.assertEqual(len(timeline), 9)
         self.assertAlmostEqual(probe(out).seconds, timeline[-1][1], delta=0.15)
+        self.assertAlmostEqual(video_seconds(out), timeline[-1][1], delta=0.15)   # picture as long as sound
         self.assertFalse(list((self.root / "final" / ".work").glob("chunk-*.mp4")))
 
     def test_probe_rejects_garbage(self) -> None:

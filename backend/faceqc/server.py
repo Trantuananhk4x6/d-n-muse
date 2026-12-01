@@ -27,6 +27,7 @@ MODELS = os.environ.get("FACEQC_MODELS", "/models")
 DETECT = os.path.join(MODELS, "face_detection_yunet_2023mar.onnx")
 RECOG = os.path.join(MODELS, "face_recognition_sface_2021dec.onnx")
 MAX_BODY = 64 * 1024 * 1024
+DETECT_SIDE = 640         # YuNet finds faces of ~40-450 px; bigger portraits are scanned at this size
 
 
 def _image(b64: str) -> np.ndarray | None:
@@ -44,46 +45,43 @@ class Scorer:
         self.detector = cv2.FaceDetectorYN.create(DETECT, "", (320, 320), 0.8, 0.3, 50)
         self.recognizer = cv2.FaceRecognizerSF.create(RECOG, "")
 
-    def detect(self, img: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
-        """Raw YuNet rows in `img` coordinates. A face filling the frame (close-up portrait) is
-        often missed, so retry once on a padded copy and map the boxes back."""
+    def detect(self, img: np.ndarray, min_face: int) -> tuple[np.ndarray, list[tuple[int, np.ndarray]], float, int]:
+        """Faces of at least `min_face` original pixels as (size, YuNet row in `src` coordinates);
+        original = (src - off) / scale. YuNet misses very large faces (a 1344x1792 portrait, a
+        tight 768 px crop) and may then only report a tiny false face, so it retries on a copy
+        whose longest side is DETECT_SIDE, then on a padded one (a face filling the frame)."""
         h, w = img.shape[:2]
-        self.detector.setInputSize((w, h))
-        _, found = self.detector.detect(img)
-        if found is not None and len(found):
-            return img, list(found)
-        pad = int(max(h, w) * 0.35)
-        padded = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(128, 128, 128))
-        self.detector.setInputSize((w + 2 * pad, h + 2 * pad))
-        _, found = self.detector.detect(padded)
-        return padded, list(found) if found is not None else []
+        scale = min(1.0, DETECT_SIDE / max(h, w))
+        small = img if scale == 1.0 else cv2.resize(img, (round(w * scale), round(h * scale)),
+                                                    interpolation=cv2.INTER_AREA)
+        pad = int(max(small.shape[:2]) * 0.35)
+        padded = cv2.copyMakeBorder(small, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(128, 128, 128))
+        tries = [(img, 1.0, 0)] + ([(small, scale, 0)] if scale < 1.0 else []) + [(padded, scale, pad)]
+        for src, k, off in tries:
+            self.detector.setInputSize((src.shape[1], src.shape[0]))
+            _, found = self.detector.detect(src)
+            kept = [(int(min(f[2], f[3]) / k), f) for f in (found if found is not None else [])]
+            kept = [(size, f) for size, f in kept if size >= min_face]
+            if kept:
+                return src, kept, k, off
+        return img, [], 1.0, 0
 
     def faces(self, img: np.ndarray, min_face: int) -> list[tuple[int, np.ndarray]]:
-        src, found = self.detect(img)
-        out = []
-        for face in found:
-            size = int(min(face[2], face[3]))
-            if size < min_face:
-                continue
-            aligned = self.recognizer.alignCrop(src, face)
-            out.append((size, self.recognizer.feature(aligned)))
-        return out
+        src, found, _scale, _off = self.detect(img, min_face)
+        return [(size, self.recognizer.feature(self.recognizer.alignCrop(src, face))) for size, face in found]
 
     def describe(self, img: np.ndarray, min_face: int) -> list[dict]:
         """Every face with its box (original coordinates), sharpness, frontalness and embedding."""
-        src, found = self.detect(img)
-        off = (src.shape[1] - img.shape[1]) // 2
+        src, found, scale, off = self.detect(img, min_face)
         out = []
-        for face in found:
-            size = int(min(face[2], face[3]))
-            if size < min_face:
-                continue
-            x, y, fw, fh = (float(v) for v in face[:4])
+        for size, face in found:
+            x, y, fw, fh = ((float(face[0]) - off) / scale, (float(face[1]) - off) / scale,
+                            float(face[2]) / scale, float(face[3]) / scale)
             aligned = self.recognizer.alignCrop(src, face)
             gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
             reye, leye, nose = face[4:6], face[6:8], face[8:10]
             dr, dl = float(np.linalg.norm(nose - reye)), float(np.linalg.norm(nose - leye))
-            out.append({"box": [round(x - off, 1), round(y - off, 1), round(fw, 1), round(fh, 1)],
+            out.append({"box": [round(x, 1), round(y, 1), round(fw, 1), round(fh, 1)],
                         "conf": round(float(face[14]), 3), "size": size,
                         "sharp": round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 1),
                         "frontal": round(1.0 - abs(dr - dl) / max(dr + dl, 1e-6), 3),

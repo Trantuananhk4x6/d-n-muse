@@ -25,6 +25,8 @@ MIN_FACE = 60       # px: smaller faces are too blurry to be a reference
 MAX_CANDIDATES = 8  # faces offered for "this is the character" when photos hold several people
 FACE_OUT = 768      # face crop: square side in px
 BUST_OUT = (768, 1024)
+FRAME_FACE = 0.26   # opening frame from a real photo: face height / frame height
+FRAME_LONG = 1280   # opening frame: long side in px
 
 
 class Detector(Protocol):
@@ -135,6 +137,22 @@ def bust_rect(box: list[float], img_w: int, img_h: int, others: list[list[float]
     return (*_shrink(make, 3.4, 1.6, list(others)), *BUST_OUT)
 
 
+def frame_rect(box: list[float], img_w: int, img_h: int, aspect: str,
+               others: list[list[float]] = ()) -> tuple[float, ...]:
+    """An opening video frame of `aspect` ("9:16") cut from a real photo: the face about a
+    quarter of the frame height, eyes in the upper third, other people's faces kept out.
+    Output long side FRAME_LONG px."""
+    x, y, w, h = box
+    aw, ah = (int(v) for v in aspect.split(":"))
+
+    def make(k: float) -> tuple[float, float, float, float]:
+        fh = k * h / FRAME_FACE
+        return _fit(x + w / 2, y + h / 2 - 0.36 * fh, fh * aw / ah, fh, img_w, img_h)
+    rect = _shrink(make, 1.0, 0.55, list(others))
+    out = (FRAME_LONG, round(FRAME_LONG * ah / aw)) if aw >= ah else (round(FRAME_LONG * aw / ah), FRAME_LONG)
+    return (*rect, *out)
+
+
 def analyze(folder: Path, photos: list[str], qc: Detector, chosen: tuple[int, int] | None = None) -> dict:
     """Analyse a character's photos in `folder`; writes crops there and returns the analysis dict
     (stored as character["analysis"]). Never raises for a missing face: that is a valid result."""
@@ -142,13 +160,10 @@ def analyze(folder: Path, photos: list[str], qc: Detector, chosen: tuple[int, in
     base = {"checked": time.time(), "photos": [], "crops": [], "candidates": [], "warnings": [], "subject": None}
     if not qc.available():
         return {**base, "status": "offline", "human": False}
-    for old in [*folder.glob("mat-*.jpg"), *folder.glob("vai-*.jpg"), *folder.glob("ung-vien-*.jpg")]:
-        old.unlink(missing_ok=True)
-    if not paths:
-        return {**base, "status": "no-face", "human": False}
-    images = qc.detect(paths)
-    anchor, per, ambiguous = pick_subject(images, chosen)
+    images = qc.detect(paths) if paths else []
+    anchor, per, ambiguous = pick_subject(images, chosen) if images else (None, [], False)
     if anchor is None:
+        _drop_stale(folder, set())
         return {**base, "status": "no-face", "human": False}
     out = {**base, "status": "done", "human": True, "subject": list(anchor)}
     for n, (path, im, (j, sim)) in enumerate(zip(paths, images, per), start=1):
@@ -157,13 +172,15 @@ def analyze(folder: Path, photos: list[str], qc: Detector, chosen: tuple[int, in
         if j is not None:
             face = im["faces"][j]
             others = [f["box"] for k, f in enumerate(im["faces"]) if k != j]
-            row.update(quality=quality(face), size=face["size"])
+            # where the character is, for an opening frame cut from the real photo (frame_rect)
+            row.update(quality=quality(face), size=face["size"], box=face["box"], img=[im["w"], im["h"]],
+                       others=others)
             jpg_face, jpg_bust = qc.crop(path, [face_rect(face["box"], im["w"], im["h"], others),
                                                 bust_rect(face["box"], im["w"], im["h"], others)])
             for kind, prefix, data in (("face", "mat", jpg_face), ("bust", "vai", jpg_bust)):
                 if data:
                     name = f"{prefix}-{n}.jpg"
-                    (folder / name).write_bytes(data)
+                    _write(folder / name, data)
                     out["crops"].append({"file": name, "kind": kind, "from": path.name, "quality": row["quality"]})
         out["photos"].append(row)
     out["crops"].sort(key=lambda c: -c["quality"])
@@ -175,10 +192,26 @@ def analyze(folder: Path, photos: list[str], qc: Detector, chosen: tuple[int, in
             name = f"ung-vien-{i + 1}-{k + 1}.jpg"
             data = qc.crop(paths[i], [(*face_rect(f["box"], images[i]["w"], images[i]["h"])[:4], 256, 256)])[0]
             if data:
-                (folder / name).write_bytes(data)
+                _write(folder / name, data)
                 out["candidates"].append({"file": name, "photo": i, "face": k, "chosen": (i, k) == anchor})
     out["warnings"] = warnings(out, ambiguous)
+    _drop_stale(folder, {c["file"] for c in out["crops"]} | {c["file"] for c in out["candidates"]})
     return out
+
+
+def _write(path: Path, data: bytes) -> None:
+    """Replace a crop in one step: a render reading it at that moment never sees half a file."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def _drop_stale(folder: Path, keep: set[str]) -> None:
+    """Remove old crops only after the new ones are written: renders queued meanwhile still
+    find their reference files (deleting first made them fail as "file not found")."""
+    for old in [*folder.glob("mat-*.jpg"), *folder.glob("vai-*.jpg"), *folder.glob("ung-vien-*.jpg")]:
+        if old.name not in keep:
+            old.unlink(missing_ok=True)
 
 
 def warnings(analysis: dict, ambiguous: bool) -> list[str]:

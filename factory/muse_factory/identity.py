@@ -139,7 +139,9 @@ def analyze(lib: Library, client: MuseClient, fid: str, chat: Callable[[MuseClie
     existed, or imported) and tag every scene with them. Chunked for long films."""
     film = lib.film(fid)
     cast = [lib.character(c) for c in film["cast"] if lib.char_dir(c).exists()]
-    cast_text = "\n".join(f"- {c['name']}: {c.get('description') or ''}" for c in cast) or "- (không có)"
+    from .writer import PHOTO_NOTE  # local import: writer imports films, which imports identity
+    cast_text = "\n".join(f"- {c['name']}" + (f" ({PHOTO_NOTE})" if c.get("photos") else "")
+                          + f": {c.get('description') or ''}" for c in cast) or "- (không có)"
     rows = [(s["id"], s) for e in film.get("episodes") or [] for s in e["scenes"]]
     tags: dict[str, dict] = {}
     for start in range(0, len(rows), 80):

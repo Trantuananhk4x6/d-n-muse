@@ -15,12 +15,14 @@ from . import identity
 from .characters import face_refs, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
+from .faces import Detector, frame_rect
 from .jobs import ASPECTS, JobSpec
 from .library import Library, new_id
 from .media import assemble, concat_files, finish_video, write_srt
 from .samples import SampleLibrary
 from .store import DONE, JobRow
 from .writer import GENRES
+from .voicematch import match_clips
 
 MAX_EPISODES = 60
 MAX_SCENES = 30
@@ -47,16 +49,16 @@ GRADES = {
 }
 POST_DEFAULTS = {"transition": "auto", "subtitles": "burn", "title_card": True, "upscale": False,
                  "music": None, "music_db": -20}
-SMOOTH = ("CHUYỂN ĐỘNG: hành động chính diễn ra trọn vẹn trong clip, thấy rõ lúc bắt đầu và lúc kết thúc, kết ở "
-          "một nhịp tự nhiên (một ánh nhìn, một phản ứng, đặt đồ vật xuống); máy quay chuyển động đều từ khung đầu "
-          "đến khung cuối, không khởi động chậm, không khựng, không đứng hình.")
-ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân, mỗi bàn tay 5 ngón; không thừa hay thiếu tay chân, "
-           "không dính hay xuyên vào người khác; tay cầm đồ vật tự nhiên. Quần áo là vải thật: chất liệu rõ (cotton, "
-           "len, jean, lụa...), có nếp nhăn, đường may, rủ theo trọng lực, vừa người và chuyển động theo cơ thể.")
-REAL_SKIN = "Người thật: da có lỗ chân lông và khuyết điểm nhỏ, tóc từng sợi, không bóng nhựa, không làm mịn kiểu AI."
+SMOOTH = ("CHUYỂN ĐỘNG: một hành động chính diễn trọn từ đầu đến cuối clip, kết ở một nhịp tự nhiên (ánh nhìn, "
+          "phản ứng, đặt đồ vật xuống); máy chuyển động đều và liên tục từ khung đầu đến khung cuối.")
+ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân, bàn tay 5 ngón, cơ thể tách bạch với người bên "
+           "cạnh, tay cầm đồ vật tự nhiên. Quần áo là vải thật có nếp nhăn, đường may, rủ theo trọng lực và chuyển "
+           "động theo cơ thể.")
+REAL_SKIN = "Người thật quay bằng máy điện ảnh: da có lỗ chân lông, tóc từng sợi, bề mặt da tự nhiên."
 MAX_REFS = 10         # muse2api accepts at most 10 reference files per job (images + audio + video)
+FACE_REFS = 4         # face photos per person at most: several real photos lock a face better than one
 MAX_CHAIN = 4         # after this many chained shots, re-anchor faces on the character photos
-EDIT_VERSION = 3      # bump when the editing recipe changes so finished episodes re-assemble
+EDIT_VERSION = 5      # bump when the editing recipe changes so finished episodes re-assemble
 NO_TEXT = "RÀNG BUỘC: không chèn chữ, phụ đề hay logo lên hình; không đổi mặt nhân vật."
 NO_TEXT_AD = ("RÀNG BUỘC: không chèn chữ hay phụ đề lên hình (chữ in sẵn trên bao bì sản phẩm giữ nguyên); "
               "không đổi mặt nhân vật; không làm méo sản phẩm.")
@@ -273,6 +275,7 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
                      "độ, như một cú máy liền không cắt." + (f" Bắt đầu đúng từ trạng thái cuối cảnh trước: {end}."
                                                              if end else "") + "⟧")
         offset = 1  # the runner inserts that frame in front of the faces
+    cast_at = len(lines)   # who is who ([图N] per person) goes first: references bind best when named early
     if scene.get("location"):
         lines.append(f"BỐI CẢNH: {scene['location']}.")
     motion = "Từ khoảnh khắc trong [图1], chuyển động bắt đầu: "   # I2V: describe only what the frame lacks
@@ -284,14 +287,14 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
         lines.append(f"CẢNH: ⟦{motion}⟧{shot}")    # plain "CẢNH: shot" when the frame is missing
     else:
         lines.append(f"CẢNH: {shot}")
+    shot_at = len(lines) - 1
     camera = f"MÁY QUAY (đạo diễn hình ảnh chuyên nghiệp): {scene.get('size') or 'trung cảnh'}"
     if scene.get("lens"):
         camera += f", ống kính {scene['lens']}"
     camera += f", {scene.get('camera') or 'máy tĩnh'}"
     if scene.get("camera_note"):
         camera += f" ({scene['camera_note']})"
-    lines.append(camera + ". Chuyển động máy mượt như dolly/gimbal điện ảnh, có lý do, không rung giật, "
-                 "lấy nét chuẩn vào nhân vật chính, bố cục một phần ba, có tiền cảnh tạo chiều sâu.")
+    lines.append(camera + ". Máy mượt như gimbal điện ảnh, nét vào nhân vật chính, có tiền cảnh tạo chiều sâu.")
     if scene.get("light"):
         lines.append(f"ÁNH SÁNG: {scene['light']}.")
     lines.append(f"MÀU PHIM (giữ giống mọi cảnh): {film.get('grade') or GRADES.get(film.get('style') or '', GRADES['dien-anh'])}.")
@@ -308,30 +311,51 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
     # faces get what the reference budget leaves after the frame, location, product, voice and style clip
     avail = MAX_REFS - offset - (1 if place else 0) - (2 if film.get("kind") == "ad" else 0) - (
         1 if scene.get("dialogue") and not for_image else 0) - (1 if style_clip and not for_image else 0)
-    per_char = max(1, min(3, avail // max(1, len(people))))
+    framed = bool((keyframe or chain) and not for_image)   # [图1] = the opening picture of this shot
+    in_frame = {n.lower() for n in _people_names(film, prev or {})} if chain and not keyframe else None
+    per_char = max(1, min(FACE_REFS, avail // max(1, len(people))))
     faces = 0
+    cast: list[str] = []
+    locked: list[str] = []
     for person in people:
         member = by_id.get(person.get("cid") or "")
         refs = (face_refs(lib, member, per_char, scene.get("size") or "") if member
                 else identity.ref_paths(lib, film, person, "c"))[:max(0, avail - faces)]
         look = person.get("look") or (member.get("description") if member else "") or ""
+        if refs:
+            look = outfit_only(look)
         outfit = (f" Ngoại hình và trang phục cố định cả phim (cùng màu, kiểu, chất liệu ở mọi cảnh): {look}."
                   if look else "")
+        if framed and (in_frame is None or person["name"].lower() in in_frame):
+            # the shot starts on a picture that already shows what this person wears: a written outfit
+            # that differs from it made Muse change clothes mid-scene (navy polo -> white shirt)
+            outfit, look = (f" Trang phục giữ đúng như {person['name']} đang mặc trong [图1] (cùng màu, kiểu, "
+                            "chất liệu), không thay đồ."), ""
         if refs:
             tokens = "".join(f"[图{offset + faces + k + 1}]" for k in range(len(refs)))
             faces += len(refs)
             images.extend(refs)
+            locked.append(person["name"])
             # reference scope: the photo gives the person; a written look overrides the photo's clothes
             scope = (f" Từ {tokens} chỉ lấy mặt, tóc, da, vóc dáng; quần áo theo mô tả trên, không theo quần áo "
                      f"hay nền trong ảnh." if look else
+                     f" Từ {tokens} chỉ lấy mặt, tóc, da, vóc dáng; bỏ qua quần áo và nền ảnh." if framed else
                      f" Từ {tokens} lấy mặt, tóc, da, vóc dáng và giữ quần áo như trong ảnh; bỏ qua nền ảnh.")
-            lines.append(f"KHOÁ NHÂN VẬT {person['name']}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật "
-                         f"(cùng loài, khung mặt, mắt, mũi, miệng, lông mày, cằm, nốt ruồi, kiểu tóc/lông, màu da, "
-                         f"tuổi, vóc dáng; không làm đẹp, không trẻ hoá, không đổi dân tộc; con vật hay đồ vật thì "
-                         f"giữ nguyên, không biến thành người). Chi tiết trên mặt (kính, râu, nốt ruồi, kiểu tóc) "
-                         f"luôn theo ảnh; mô tả chữ khác ảnh thì theo ảnh.{outfit}{scope} Giữ nguyên suốt bối cảnh.")
+            cast.append(f"KHOÁ NHÂN VẬT {person['name']}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật."
+                        f"{outfit}{scope}")
         elif look:
-            lines.append(f"NHÂN VẬT {person['name']}:{outfit} Giữ đúng như vậy ở mọi cảnh.")
+            cast.append(f"NHÂN VẬT {person['name']}:{outfit} Giữ đúng như vậy ở mọi cảnh.")
+    if locked:   # said once for every locked person
+        cast.append("Mỗi nhân vật đã khoá: đúng khung mặt, mắt, mũi, miệng, lông mày, tóc, màu da, tuổi, vóc dáng và "
+                    "chi tiết trên mặt (kính, râu, nốt ruồi) như ảnh của họ; ảnh là chuẩn, chữ khác ảnh thì theo ảnh; "
+                    "không làm đẹp, không trẻ hoá; con vật vẫn là con vật.")
+    if len(locked) > 1:   # several references in one shot: say plainly that faces never swap or blend
+        cast.append(f"KHÔNG TRỘN MẶT: {', '.join(locked)} là {len(locked)} người khác nhau; mỗi người giữ đúng mặt, "
+                    "trang phục, vị trí và lời thoại của mình, không hoán đổi, không pha trộn nét mặt.")
+    if people and not for_image:
+        cast.append("Mặt nhân vật rõ nét, đủ sáng, cân đối và ổn định suốt clip.")
+    lines[shot_at] = wear_in_shot(lines[shot_at], locked)
+    lines[cast_at:cast_at] = cast
     face = expression(scene) if people else ""
     if face:
         lines.append(f"BIỂU CẢM: {face}.")
@@ -341,7 +365,10 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
         refs = identity.ref_paths(lib, film, place, "l")
         token = f"[图{offset + faces + 1}]" if refs else ""
         images.extend(refs)
-        lines.append(f"BỐI CẢNH CỐ ĐỊNH {place['name']}: {place.get('look') or ''}"
+        where = place.get("look") or ""
+        if token:   # the picture holds the set; the text keeps only its gist
+            where = " ".join(re.split(r"(?<=\.)\s+", where.strip())[:2])
+        lines.append(f"BỐI CẢNH CỐ ĐỊNH {place['name']}: {where}"
                      + (f" Giống hệt ảnh {token}: cùng bố trí, đồ vật, màu tường, ánh sáng." if token else "")
                      + " Không thay đổi cách bày trí giữa các cảnh.")
     if film.get("kind") == "ad":
@@ -357,16 +384,16 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
     speaker = scene.get("speaker") or ""
     if scene.get("dialogue") and speaker and not for_image:
         # one speaker per shot, named and placed; everyone else visibly silent
-        others = [p["name"] for p in people if p["name"].lower() != speaker.lower()]
-        lines.append(f'THOẠI CHÍNH XÁC (tiếng Việt): chỉ {speaker} nói "{scene["dialogue"]}", khẩu hình khớp '
-                     f"từng chữ." + (f" {', '.join(others)} im lặng, miệng khép, chỉ nghe và phản ứng bằng ánh mắt."
-                                     if others else ""))
-        char = chars.get(speaker)
-        if not char:   # an identity character cast with a real person
-            cid = next((c.get("cid") for c in ident.get("characters") or []
-                        if c["name"].lower() == speaker.lower()), None)
-            char = next((c for c in chars.values() if c["id"] == cid), None) if cid else None
-        voice = voice_ref(lib, char) if char else None
+        others = [n for n in dict.fromkeys([p["name"] for p in people] + _people_names(film, scene))
+                  if n.lower() != speaker.lower()]   # cast or not, every listener stays silent
+        where = re.search(rf"{re.escape(speaker)}[^.;]{{0,80}}?bên (trái|phải)", scene["shot"], re.I)
+        pos = f" (người bên {where.group(1).lower()} khung)" if where else ""
+        lines.append(f'THOẠI CHÍNH XÁC (tiếng Việt): chỉ {speaker}{pos} nói "{scene["dialogue"]}", một giọng duy nhất '
+                     f"trong clip, khẩu hình khớp từng chữ, mặt {speaker} thấy rõ khi nói."
+                     + (f" {', '.join(others)} im lặng, miệng khép, chỉ nghe và phản ứng bằng ánh mắt; máy quay qua vai: "
+                        f"{', '.join(others)} quay nghiêng hoặc quay lưng về máy, không thấy khẩu hình."
+                        if others else ""))
+        voice = speaker_voice(lib, film, speaker, chars)
         text = voice_text(lib, film, speaker, chars)
         if voice:
             audio.append(voice)
@@ -493,6 +520,110 @@ def voice_text(lib: Library, film: dict, name: str, chars: dict[str, dict]) -> s
     return bank[int(hashlib.sha256(name.lower().encode()).hexdigest(), 16) % len(bank)]
 
 
+_WEAR = re.compile(r"(trang phục|quần|áo|váy|đầm|mặc|giày|dép|guốc|khăn|mũ|nón|vest|sơ mi|hoodie|đồng phục|"
+                   r"thắt lưng|đai|găng|đồng hồ|vòng|nhẫn|túi|ba ?lô|yếm|khoác|cà vạt|trâm|hoa tai|bông tai|vải)", re.I)
+
+
+def outfit_only(look: str) -> str:
+    """The clothing clauses of a look. With face photos the picture is the truth for the face: a
+    written face ("mặt gầy, kính gọng đen") only competes with it, so only what to wear stays."""
+    parts = [p.strip(" ,") for p in re.split(r"(?<=[.;])\s+|;\s*", look) if p.strip(" .;,")]
+    kept = " ".join(p if p.endswith((".", ";")) else p + "." for p in parts if _WEAR.search(p)).rstrip(".;")
+    return _GLASSES.sub("", kept).strip(" ,")
+
+
+_GLASSES = re.compile(r",?\s*(?:đeo |mang )?(?:cặp |chiếc )?kính (?:gọng|cận|cũ|tròn|dày|mỏng)[^,.;()]*", re.I)
+
+
+def wear_in_shot(shot: str, names: list[str]) -> str:
+    """In "Name (hoodie xám, kính gọng đen)" keep only the clothes: the face of a person with photos
+    comes from the photos, and a written "kính" draws glasses on a face that has none."""
+    for name in names:
+        def keep(m: re.Match) -> str:
+            items = [i.strip() for i in m.group(2).split(",") if _WEAR.search(i)]
+            return m.group(1) + (f" ({', '.join(items)})" if items else "")
+        shot = re.sub(rf"({re.escape(name)})\s*\(([^()]*)\)", keep, shot)
+    if names:   # glasses are a face detail: the photos decide, a written pair draws them on anyone
+        shot = _GLASSES.sub("", shot)
+        shot = re.sub(r"\s+([,.;])", r"", re.sub(r",\s*,", ",", shot))
+    return shot
+
+
+# ---- voice lock: one voice per character for the whole film ---------------------------------
+VOICE_DIR = "giong"   # film folder: voices taken from each speaker's first rendered line
+
+
+def speaker_member(film: dict, name: str, chars: dict[str, dict]) -> dict | None:
+    """The cast character playing `name` (directly, or through an identity entry cast with one)."""
+    if name in chars:
+        return chars[name]
+    cid = next((c.get("cid") for c in (film.get("identity") or {}).get("characters") or []
+                if c["name"].lower() == name.lower()), None)
+    return next((c for c in chars.values() if c["id"] == cid), None) if cid else None
+
+
+def film_voice(lib: Library, film: dict, name: str) -> Path | None:
+    entry = (film.get("voices") or {}).get(name.lower())
+    path = lib.film_dir(film["id"]) / VOICE_DIR / entry["file"] if entry else None
+    return path if path and path.is_file() else None
+
+
+def speaker_voice(lib: Library, film: dict, name: str, chars: dict[str, dict]) -> str | None:
+    """The voice sample sent as [音频1]: the character's own (uploaded / locked by the user) wins,
+    else the voice this film locked from the speaker's first rendered line."""
+    member = speaker_member(film, name, chars)
+    own = voice_ref(lib, member) if member else None
+    found = own or film_voice(lib, film, name)
+    return str(found) if found else None
+
+
+def _people_names(film: dict, scene: dict) -> list[str]:
+    ident = film.get("identity") or {}
+    if ident.get("characters"):
+        return [p["name"] for p in identity.scene_people(ident, scene)]
+    return list(scene.get("characters") or [])
+
+
+def voice_pilots(lib: Library, film: dict, chars: dict[str, dict] | None = None) -> dict[str, str]:
+    """speaker (lower case) -> job of the scene that sets their voice, for speakers with no voice
+    yet: their first line spoken alone in a fresh (unchained) shot, else their first line. Every
+    other line of theirs waits for it and then carries that voice as [音频1], so a character
+    never changes voice between scenes. The pilot itself never waits, so no wait can loop."""
+    if film.get("voice_lock") is False:
+        return {}
+    chars = cast_map(lib, film) if chars is None else chars
+    first: dict[str, str] = {}
+    alone: dict[str, str] = {}
+    for e_no, episode in enumerate(film.get("episodes") or [], start=1):
+        flags = chain_flags(lib, film, episode["scenes"])
+        for chained, scene in zip(flags, episode["scenes"]):
+            name = scene.get("speaker") or ""
+            if not (scene.get("dialogue") and name) or speaker_voice(lib, film, name, chars):
+                continue
+            key, job = name.lower(), base_job(e_no, scene)
+            if not chained:
+                first.setdefault(key, job)
+                if len(_people_names(film, scene)) <= 1:
+                    alone.setdefault(key, job)
+    return {k: alone.get(k, v) for k, v in first.items()}
+
+
+def capture_voice(lib: Library, fid: str, name: str, clip: Path, job: str) -> dict:
+    """Keep the voice a speaker had in their pilot clip (speech band, max 10 s) for the film."""
+    from .media import _ffmpeg
+    folder = lib.film_dir(fid) / VOICE_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"{hashlib.sha256(name.lower().encode()).hexdigest()[:10]}.mp3"
+    _ffmpeg(["-i", str(clip), "-t", "10", "-vn", "-af", "highpass=f=80,lowpass=f=8000,loudnorm=I=-18",
+             "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-q:a", "3", str(dest)], 120, "tách giọng")
+    with lib.lock:
+        film = lib.film(fid)
+        voices = dict(film.get("voices") or {})
+        voices[name.lower()] = {"name": name, "file": dest.name, "from": job}
+        film["voices"] = voices
+        return lib.save_film(film)
+
+
 def _has_people(film: dict, scene: dict) -> bool:
     ident = film.get("identity") or {}
     return bool(identity.scene_people(ident, scene) if ident.get("characters") else scene.get("characters"))
@@ -563,6 +694,7 @@ def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) 
         except LookupError:
             follow = []
     specs: list[JobSpec] = []
+    pilots = voice_pilots(lib, film, chars)
     k = 0  # scene number across the whole film: scene k follows sample shot k
     for e_no, episode in enumerate(film.get("episodes") or [], start=1):
         prev, prev_scene = "", None
@@ -580,12 +712,14 @@ def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) 
             k += 1
             prompt, refs = shot_prompt(lib, film, scene, chars, keyframe=keyframe, chain=chain,
                                        style_note=style_note, style_clip=clip, follow=bool(follow), prev=prev_scene)
+            pilot = pilots.get((scene.get("speaker") or "").lower()) if scene.get("dialogue") else None
+            wait = pilot if pilot and pilot != job else ""   # speak only once the voice is locked
             common = dict(aspect=film["aspect"], duration=duration, images=tuple(refs),
-                          after=prev if chain else "", chain=chain)
+                          after=prev if chain else wait, chain=chain)
             specs.append(JobSpec(job_id=job, prompt=prompt, group=f"tap{e_no:02d}", order=s_no, **common))
             body, sep, rules = prompt.rpartition("\n\n")   # take note before the hard-constraints paragraph
-            for k, take in enumerate(scene.get("takes") or [], start=2):
-                note = f" PHIÊN BẢN {k}: cùng nội dung, diễn xuất và góc máy khác một chút."
+            for n, take in enumerate(scene.get("takes") or [], start=2):
+                note = f" PHIÊN BẢN {n}: cùng nội dung, diễn xuất và góc máy khác một chút."
                 specs.append(JobSpec(job_id=take, order=s_no, group="",
                                      prompt=(body + note + sep + rules) if sep else prompt + note, **common))
             prev, prev_scene = job, scene
@@ -658,6 +792,8 @@ def make_keyframes(lib: Library, client: MuseClient, fid: str, scene_ids: list[s
                 break
             lib.update_film(fid, keyframe_status=f"Đang vẽ phân cảnh {n}/{len(todo)}")
             scene = lib.film(fid)["episodes"][e]["scenes"][s]
+            if scene_ids is None and scene.get("keyframe"):
+                continue   # drawn meanwhile (face lock): a second still would replace a file a render uses
             body, refs = shot_prompt(lib, film, scene, chars, keyframe=None, chain=False, for_image=True)
             name = f"{scene['id']}-{int(time.time())}.webp"
             best: tuple[float, Path] | None = None
@@ -699,6 +835,42 @@ def make_keyframes(lib: Library, client: MuseClient, fid: str, scene_ids: list[s
         raise
 
 
+def photo_keyframe(lib: Library, qc: Detector, fid: str, sid: str) -> dict:
+    """Open the scene on the character's own photo instead of a drawn still ("ảnh thật"): Muse
+    then animates the real face rather than redrawing it, which keeps weight, age and features
+    far better. Uses the best photo where the character stands alone, cut to the film aspect."""
+    film = lib.film(fid)
+    _e, _s, scene = find_scene(film, sid)
+    ident = film.get("identity") or {}
+    people = (identity.scene_people(ident, scene) if ident.get("characters") else
+              [{"cid": c["id"]} for n, c in cast_map(lib, film).items() if n in (scene.get("characters") or [])])
+    cids = [p["cid"] for p in people if p.get("cid") and p["cid"] in film["cast"]]
+    if not cids:
+        raise FactoryError("Cảnh này không có nhân vật nào có ảnh thật")
+    char = lib.character(cids[0])
+    rows = [r for r in (char.get("analysis") or {}).get("photos") or [] if r.get("box")]
+    if not rows:
+        raise FactoryError(f"Chưa phân tích ảnh của {char['name']}: mở hồ sơ nhân vật, bấm Phân tích lại")
+    row = max(rows, key=lambda r: (r["faces"] == 1, r["quality"]))
+    rect = frame_rect(row["box"], *row["img"], film["aspect"], row.get("others") or [])
+    data = qc.crop(lib.char_dir(char["id"]) / row["file"], [rect])[0]
+    if not data:
+        raise FactoryError("Không cắt được ảnh thật, kiểm tra faceqc")
+    folder = lib.film_dir(fid) / "keyframes"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"{sid}-anh-that-{int(time.time())}.jpg"
+    (folder / name).write_bytes(data)
+    with lib.lock:
+        fresh = lib.film(fid)
+        e, s, _scene = find_scene(fresh, sid)
+        old = fresh["episodes"][e]["scenes"][s].get("keyframe")
+        fresh["episodes"][e]["scenes"][s].update(keyframe=name, keyframe_score=1.0)
+        saved = lib.save_film(fresh)
+    if old and old != name:
+        (folder / old).unlink(missing_ok=True)
+    return saved
+
+
 def clear_keyframe(lib: Library, fid: str, sid: str) -> dict:
     with lib.lock:
         film = lib.film(fid)
@@ -722,13 +894,28 @@ def _recipe(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+def _voice_target(lib: Library, film: dict) -> Callable[[dict, Path], Path | None]:
+    """Reference voice for voicematch: the speaker's own voice, else the film's locked one; the
+    pilot line the film voice was captured from is that reference, so it is left alone."""
+    chars = cast_map(lib, film)
+
+    def target(scene: dict, clip: Path) -> Path | None:
+        name = scene["speaker"]
+        if ((film.get("voices") or {}).get(name.lower()) or {}).get("from") == clip.stem:
+            return None
+        ref = speaker_voice(lib, film, name, chars)
+        return Path(ref) if ref else None
+    return target
+
+
 def produce_episode(lib: Library, film: dict, rows: dict[str, JobRow], e_no: int, final_dir: Path) -> Path | None:
     """Join the chosen clips of one episode with smooth transitions, then subtitles, title
     card, background music and 1080p. Skips work when nothing changed."""
     episode = film["episodes"][e_no - 1]
-    clips = [chosen_clip(rows, e_no, s) for s in episode["scenes"]]
-    if not clips or any(c is None for c in clips):
+    found = [chosen_clip(rows, e_no, s) for s in episode["scenes"]]
+    if not found or any(c is None for c in found):
         return None
+    clips = match_clips(episode["scenes"], [c for c in found if c], _voice_target(lib, film))
     post = {**POST_DEFAULTS, **(film.get("post") or {})}
     music = lib.film_dir(film["id"]) / post["music"] if post.get("music") else None
     dest = final_dir / f"tap{e_no:02d}.mp4"

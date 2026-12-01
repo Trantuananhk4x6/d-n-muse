@@ -114,7 +114,7 @@ class AnalyzeTest(unittest.TestCase):
         self.assertTrue(a["candidates"])                         # photo1 holds two people
         self.assertTrue(any("không thấy rõ mặt" in w for w in a["warnings"]))
         refs = [Path(p).name for p in ch.face_refs(self.lib, char, 6)]
-        self.assertEqual(refs, ["mat-2.jpg", "vai-2.jpg", "mat-1.jpg", "vai-1.jpg", "photo2.jpg"])  # crops first,
+        self.assertEqual(refs, ["mat-2.jpg", "mat-1.jpg", "vai-2.jpg", "vai-1.jpg", "photo2.jpg"])  # two real faces first,
         # then only the raw photo that holds the character alone (photo1 has a friend, photo3 a stranger)
 
     def test_user_pick_sticks_and_offline_keeps_crops(self) -> None:
@@ -183,6 +183,60 @@ class KeyframeLikenessTest(unittest.TestCase):
         nobody = films.make_keyframes(self.lib, fake_muse_images(), self.film["id"], [scene["id"]],
                                       poll=lambda _s: None, score=lambda *_a: None)
         self.assertNotIn("keyframe_score", nobody["episodes"][0]["scenes"][0])
+
+
+class ReanalyseWhileRenderingTest(unittest.TestCase):
+    setUp, tearDown, qc = AnalyzeTest.setUp, AnalyzeTest.tearDown, AnalyzeTest.qc
+
+    def test_old_crops_stay_until_the_new_ones_are_written(self) -> None:
+        """A render queued while the photos are re-analysed must still find mat-1.jpg (it used to
+        be deleted before the slow face detection and the job failed as "file not found")."""
+        ch.analyze_character(self.lib, self.qc(), self.cid)
+        seen: list[bool] = []
+        qc = self.qc()
+        detect = qc.detect
+        qc.detect = lambda images, min_face=40: (seen.append((self.folder / "mat-2.jpg").is_file()), detect(images))[1]
+        ch.analyze_character(self.lib, qc, self.cid)
+        self.assertEqual(seen, [True])
+        (self.folder / "mat-9.jpg").write_bytes(b"old")            # a crop the new analysis no longer makes
+        ch.analyze_character(self.lib, self.qc(), self.cid)
+        self.assertFalse((self.folder / "mat-9.jpg").exists())
+        self.assertFalse(list(self.folder.glob("*.tmp")))
+
+
+class PhotoKeyframeTest(unittest.TestCase):
+    """"Ảnh thật làm khung": the scene opens on the character's own photo, cut to the film frame."""
+    setUp, tearDown, qc = AnalyzeTest.setUp, AnalyzeTest.tearDown, AnalyzeTest.qc
+
+    def test_frame_rect_fits_the_aspect_and_keeps_other_faces_out(self) -> None:
+        x, y, w, h, ow, oh = faces.frame_rect([600, 300, 250, 300], 1200, 1600, "9:16", [[0, 0, 300, 300]])
+        self.assertEqual((ow, oh), (720, 1280))
+        self.assertAlmostEqual(h / w, 16 / 9, places=3)
+        self.assertTrue(x >= 0 and y >= 0 and x + w <= 1200 and y + h <= 1600)
+        self.assertTrue(x <= 600 and x + w >= 850 and y <= 300 and y + h >= 600)   # whole face inside
+        self.assertFalse(faces._intrudes((x, y, w, h), [[0, 0, 300, 300]]))         # the friend stays out
+        self.assertEqual(faces.frame_rect([500, 400, 200, 200], 1600, 1200, "16:9")[4:], (1280, 720))
+
+    def test_scene_opens_on_the_best_solo_photo(self) -> None:
+        qc = self.qc()
+        with self.assertRaises(films.FactoryError):              # not analysed yet: say so
+            films.photo_keyframe(self.lib, qc, self.film()["id"], self.sid)
+        ch.analyze_character(self.lib, qc, self.cid)
+        out = films.photo_keyframe(self.lib, qc, self.film()["id"], self.sid)
+        scene = out["episodes"][0]["scenes"][0]
+        self.assertTrue(scene["keyframe"].startswith(f"{self.sid}-anh-that-"))
+        self.assertTrue((self.lib.film_dir(out["id"]) / "keyframes" / scene["keyframe"]).is_file())
+        self.assertEqual(qc.crops[-1][0], "photo2.jpg")           # alone in the picture beats the group photo
+        self.assertEqual(qc.crops[-1][1][4:], (720, 1280))
+
+    def film(self) -> dict:
+        if not hasattr(self, "_film"):
+            film = films.new_film(self.lib, {"title": "Hẹn", "cast": [self.cid], "episodes": 1, "scenes": 1})
+            eps = [clean_episode({"title": "Một", "scenes": [{"shot": "Lan cười", "characters": ["Lan"]}]},
+                                 {"lan": "Lan"}, 1)]
+            self._film = self.lib.update_film(film["id"], episodes=eps, script_status="ready")
+            self.sid = eps[0]["scenes"][0]["id"]
+        return self._film
 
 
 if __name__ == "__main__":

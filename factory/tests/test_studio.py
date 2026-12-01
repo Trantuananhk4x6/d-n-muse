@@ -31,6 +31,18 @@ class HelpersTest(unittest.TestCase):
         self.assertIsNone(_vi_plan(None))
 
 
+class ServerTest(unittest.TestCase):
+    def test_a_second_studio_cannot_take_the_same_port(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+        from muse_factory.studio import StudioServer
+        first = StudioServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        try:
+            with self.assertRaises(OSError):   # two Studios would both send every job to Muse
+                StudioServer(("127.0.0.1", first.server_address[1]), BaseHTTPRequestHandler)
+        finally:
+            first.server_close()
+
+
 class StudioHttpTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

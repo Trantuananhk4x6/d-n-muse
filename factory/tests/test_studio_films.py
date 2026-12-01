@@ -125,6 +125,71 @@ class StudioFilmsTest(unittest.TestCase):
         self.assertEqual((post["transition"], post["subtitles"], post["upscale"]), ("black", "file", True))
         self.assertEqual(self.call(f"/api/films/{film['id']}/khong-co", {})[0], 404)
 
+    def test_render_draws_face_lock_stills_first(self) -> None:
+        lan = new_character(self.lib, "Lan", "áo dài trắng", [(b"img", ".png")])
+        film = new_film(self.lib, {"title": "Khoá", "episodes": 1, "scenes": 2, "cast": [lan["id"]], "chain": False})
+        film = save_episodes(self.lib, film["id"], [{"title": "Một", "scenes": [
+            {"shot": "Lan đứng dưới mưa", "characters": ["Lan"]}, {"shot": "phố vắng"}]}])
+        fid = film["id"]
+        drawn: list[list[str]] = []
+
+        def draw(lib, _client, fid, ids, score=None):            # Muse images are not in the fake server
+            drawn.append(ids)
+            fresh = lib.film(fid)
+            scene = next(s for s in fresh["episodes"][0]["scenes"] if s["id"] == ids[0])
+            folder = lib.film_dir(fid) / "keyframes"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "k.webp").write_bytes(b"RIFF")
+            scene["keyframe"] = "k.webp"
+            return lib.save_film(fresh)
+        with mock.patch("muse_factory.studio.make_keyframes", side_effect=draw):
+            code, res = self.call(f"/api/films/{fid}/render", {})
+            self.assertEqual((code, res["keyframes"]), (200, 1))      # only the scene with a person
+            view = self.wait(lambda: (v := self.call(f"/api/films/{fid}")[1])["counts"]["done"] == 2 and v, 30)
+        self.assertEqual(len(drawn), 1)
+        first, second = view["episodes"][0]["scenes"]
+        self.assertTrue(first.get("keyframe"))
+        self.assertFalse(second.get("keyframe"))
+        self.assertEqual(view["keyframe_status"], "")
+        prompts = [c["prompt"] for c in self.fake.created if "KHUNG MỞ ĐẦU" in c.get("prompt", "")]
+        self.assertEqual(len(prompts), 1)                              # the video starts from that still
+        # two scene redos in a row: each one gets its own still before it renders again
+        self.lib.update_film(fid, episodes=[{**view["episodes"][0], "scenes": [
+            {**s, "keyframe": None, "characters": ["Lan"]} for s in view["episodes"][0]["scenes"]]}])
+        with mock.patch("muse_factory.studio.make_keyframes", side_effect=draw):
+            for s in view["episodes"][0]["scenes"]:
+                self.assertEqual(self.call(f"/api/films/{fid}/scene", {"scene": s["id"], "action": "redo"})[0], 200)
+            self.wait(lambda: len(drawn) == 3, 30)
+            for chore in list(self.studio.chores.values()):
+                chore.join(10)
+        self.assertEqual(sorted(d[0] for d in drawn[1:]), sorted(s["id"] for s in view["episodes"][0]["scenes"]))
+
+    def test_pilot_clip_locks_the_voice_for_waiting_lines(self) -> None:
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("needs ffmpeg")
+        from test_films import make_clip
+        film = new_film(self.lib, {"title": "Giọng", "episodes": 1, "scenes": 2, "chain": False})
+        film = save_episodes(self.lib, film["id"], [{"title": "Một", "scenes": [
+            {"shot": "Lan một mình", "characters": ["Lan"], "speaker": "Lan", "dialogue": "Chào"},
+            {"shot": "Lan đi", "characters": ["Lan"], "speaker": "Lan", "dialogue": "Đi thôi"}]}])
+        fid, batch = film["id"], f"phim-{film['id']}"
+        pilot, later = (base_job(1, s) for s in film["episodes"][0]["scenes"])
+        from muse_factory.films import scene_specs
+        store = Store(self.settings.db_path)
+        try:
+            store.sync(batch, scene_specs(self.lib, film))
+            self.assertEqual(json.loads(store.rows(batch)[1].spec.to_json())["after"], pilot)
+            clip = self.settings.output_dir / batch / "clips" / f"{pilot}.mp4"
+            clip.parent.mkdir(parents=True, exist_ok=True)
+            self.studio._lock_voices(fid, {pilot: make_clip(clip)})   # what the verify hook does
+            row = next(r for r in store.rows(batch) if r.job_id == later)
+            self.assertEqual(row.spec.after, "")                         # no longer waits
+            self.assertTrue(row.spec.images[-1].endswith(".mp3"))        # and speaks with Lan's voice
+            self.assertIn("lan", self.lib.film(fid)["voices"])
+        finally:
+            store.close()
+
     def test_render_then_edit_marks_scene_stale_and_take_pick(self) -> None:
         film = self.film_with_scenes()
         fid = film["id"]
@@ -323,6 +388,8 @@ class RecoverTest(unittest.TestCase):
         self.lib.update_film(film["id"], identity_status="Đang vẽ bộ nhận diện 1/3: Lan")
         idle = new_film(self.lib, {"title": "Yên", "split": "custom", "episodes": 1, "scenes": 2})
         self.lib.update_film(idle["id"], keyframe_status="Lỗi vẽ phân cảnh: x")
+        locking = new_film(self.lib, {"title": "Khoá", "split": "custom", "episodes": 1, "scenes": 1})
+        self.lib.update_film(locking["id"], face_lock_todo=["s000001"], keyframe_status="Đang vẽ phân cảnh 1/1")
         char = new_character(self.lib, "Lan", "", [(b"img", ".jpg")])
         self.lib.update_character(char["id"], sheet_status="working", sheet_progress="2/4",
                                   angles=[{"view": "chinh-dien", "file": "goc-chinh-dien.webp"}])
@@ -333,13 +400,14 @@ class RecoverTest(unittest.TestCase):
         self.studio.write_script = lambda fid, resume=False: calls.append(("script", fid, resume))
         self.studio.film_action = lambda fid, verb, body: calls.append((verb, fid))
         self.studio.make_angles = lambda cid, views=None: calls.append(("angles", cid, views))
+        self.studio.render_film = lambda fid: calls.append(("render", fid))
 
         resumed = self.studio.recover()
 
         self.assertEqual(resumed, ["lo-chay"])
         # unfinished background work carries on by itself instead of waiting for a click
         self.assertCountEqual(calls, [("script", film["id"], True), ("keyframes", film["id"]),
-                                      ("identity-draw", film["id"]),
+                                      ("identity-draw", film["id"]), ("render", locking["id"]),
                                       ("angles", char["id"], [k for k, *_ in ANGLES if k != "chinh-dien"])])
         self.assertFalse(self.studio.running("lo-dung"))
         deadline = time.time() + 15

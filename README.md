@@ -121,9 +121,27 @@ và cùng một căn phòng nhưng mỗi lần bày một kiểu. Bộ nhận di
 - Phim mới: bộ nhận diện có sẵn khi Muse lập dàn ý. Phim cũ hoặc kịch bản dán vào: bấm **"Lập bộ nhận diện"**.
 - Vẽ xong, các cảnh chưa dựng tự dùng prompt mới. Cảnh đã dựng hiện "Đã sửa", bấm **"Dựng lại cảnh đã sửa"** nếu muốn làm lại.
 
+## Cùng một người, cùng một giọng — không nhầm thoại
+- **Khoá giọng tự động**: mỗi nhân vật chưa có giọng mẫu sẽ có một "cảnh mở giọng" (câu thoại đầu tiên, ưu tiên
+  cảnh nói một mình) được dựng trước. Studio tách giọng trong cảnh đó làm giọng mẫu của phim; mọi câu thoại sau của
+  nhân vật chờ cảnh này xong rồi mới dựng, kèm giọng mẫu. Khi ghép tập, cao độ giọng từng câu được kéo về đúng giọng
+  mẫu (Muse hay bỏ qua giọng mẫu, nên bước chỉnh sau cùng này mới là bước giữ giọng chắc chắn).
+- Giọng bạn tải lên cho nhân vật luôn được ưu tiên và không bao giờ bị ghi đè.
+- **Không nhầm thoại**: câu thoại ghi rõ người nói và vị trí (bên trái/phải khung), "một giọng duy nhất"; người
+  nghe quay nghiêng hoặc quay lưng về máy (kiểu qua vai) nên Muse không cho họ nhép miệng câu của người khác.
+
 ## Giống mặt và nối cảnh liền mạch
 
 **Giữ đúng mặt nhân vật**
+- **Khoá mặt bằng khung mở đầu** (bật sẵn): bấm "Dựng phim" thì Studio vẽ trước một ảnh tĩnh cho mỗi cảnh có người mở
+  đầu một cú máy mới, chấm xem có đúng mặt không, lệch thì vẽ lại (tối đa 3 lần). Video bắt đầu từ ảnh đó nên giữ mặt tốt
+  hơn hẳn: phim có khung mở đầu đạt điểm giống mặt 0.43–0.59, phim không có chỉ 0.04–0.26. Cảnh đã dựng xong không bị
+  vẽ lại; "Dựng lại" một cảnh cũng tự vẽ khung trước.
+- Câu lệnh gửi Muse theo cách viết của Seedance/Veo: nói rõ ai ứng với ảnh nào ngay đầu câu lệnh; có ảnh thì không tả
+  mặt bằng chữ nữa (chỉ tả quần áo); nhiều người trong một cảnh thì dặn "không trộn mặt".
+- Nhân vật có ảnh thật thì người viết kịch bản không được tả mặt, tuổi, tóc, kính: trước đây nó tự bịa "đeo kính, 35 tuổi"
+  cho người trong ảnh không đeo kính, và Muse vẽ theo chữ nên ra người khác. Mỗi cảnh tối đa 2 người rõ mặt; cảnh thoại
+  dùng trung cận hoặc cận để mặt đủ lớn, ít bị méo.
 - **Mọi ảnh thật** bạn tải lên luôn được gửi trước để khoá mặt; ảnh góc do Muse vẽ chỉ bù vào chỗ còn trống (chọn góc hợp
   với cảnh). Mỗi nhân vật tối đa 3 ảnh mẫu trong một cảnh. Ảnh đại diện nhân vật cũng là ảnh thật của bạn.
 - Ảnh góc được vẽ lại theo lệnh "chụp lại chính người này": giữ khung mặt, mắt, mũi, môi, nốt ruồi, màu da, không làm đẹp.

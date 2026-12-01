@@ -37,6 +37,8 @@ MAX_REJECTS = 1        # re-render a job at most this many times for its face (q
 MIN_FACES = 4          # need this many large faces before judging (wide shots pass)
 FPS = 2.0              # frames sampled per second of clip
 MIN_FACE_PX = 80       # faces smaller than this are too small to judge
+SCAN_SIDE = 1920       # images are shrunk to this before scoring: enough to keep the faces of a 16:9
+                       # two-shot above MIN_FACE_PX (640 dropped them all); faceqc itself rescans big portraits
 JOB_RE = re.compile(r"^t(\d{2})-(s[0-9a-f]{6})(?:-b\d+)?$")
 
 
@@ -59,7 +61,7 @@ class FaceQC:
             return False
 
     def score(self, people: dict[str, list[Path]], frames: list[Path]) -> dict:
-        enc = lambda p: base64.b64encode(Path(p).read_bytes()).decode()  # noqa: E731
+        enc = lambda p: base64.b64encode(_scan_size(Path(p))).decode()  # noqa: E731
         body = json.dumps({"people": {n: [enc(p) for p in refs] for n, refs in people.items()},
                            "frames": [enc(f) for f in frames], "min_face": MIN_FACE_PX}).encode()
         req = urllib.request.Request(self.url + "/score", data=body, method="POST",
@@ -85,11 +87,21 @@ class FaceQC:
         return [base64.b64decode(c) for c in data["crops"]]
 
 
+def _scan_size(image: Path) -> bytes:
+    """JPEG bytes no larger than SCAN_SIDE on either side; smaller images keep their size.
+    Faces too large for YuNet (a 1344x1792 portrait) are handled by faceqc's own rescan."""
+    out = subprocess.run([require("ffmpeg"), "-hide_banner", "-loglevel", "error", "-i", str(image),
+                          "-vf", f"scale='min({SCAN_SIDE},iw)':'min({SCAN_SIDE},ih)':force_original_aspect_ratio=decrease",
+                          "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                         capture_output=True, timeout=60)
+    return out.stdout or image.read_bytes()
+
+
 def sample_frames(clip: Path, folder: Path, fps: float = FPS, limit: int = 24) -> list[Path]:
-    """JPEG frames at `fps`, longest side 720 px."""
+    """JPEG frames at `fps`, longest side at most SCAN_SIDE (never enlarged)."""
     folder.mkdir(parents=True, exist_ok=True)
     subprocess.run([require("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
-                    "-vf", f"fps={fps},scale='if(gt(iw,ih),720,-2)':'if(gt(iw,ih),-2,720)'",
+                    "-vf", f"fps={fps},scale='if(gt(iw,ih),min(iw,{SCAN_SIDE}),-2)':'if(gt(iw,ih),-2,min(ih,{SCAN_SIDE}))'",
                     "-frames:v", str(limit), "-q:v", "3", str(folder / "f%03d.jpg")],
                    capture_output=True, timeout=300)
     return sorted(folder.glob("f*.jpg"))

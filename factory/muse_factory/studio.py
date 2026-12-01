@@ -19,6 +19,7 @@ import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
+import traceback
 import webbrowser
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -40,9 +41,9 @@ from . import likeness, qc
 from .ads import write_ads
 from .films import (CLIP_SECONDS, FULL_FILM, MAX_LONG_SECONDS, POST_DEFAULTS, Library, add_take, base_job,
                     chosen_clip, clear_keyframe, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
-                    make_keyframes, new_film, pick_take, plan_beats, produce_film, scene_specs, film_plan,
+                    make_keyframes, new_film, voice_pilots, capture_voice, photo_keyframe, pick_take, plan_beats, produce_film, scene_specs, film_plan,
                     style_text, FREE_RENDERS_PER_WEEK, MAX_EPISODES, MAX_SCENES, MB_PER_SCENE, SCENE_SECONDS)
-from .media import TRANSITIONS
+from .media import TRANSITIONS, probe
 from .writer import GENRES, import_script, rewrite_episode, save_episodes, write_script
 from .jobs import ASPECTS, JobSpec, load_jobs
 from . import batch as batchlib
@@ -59,6 +60,7 @@ from . import remix as remixlib
 WEB_DIR = Path(__file__).parent / "web"
 JOBS_DIR = PROJECT_ROOT / "jobs"
 QUICK = "nhanh"
+FACE_LOCK = "Đang khoá mặt: vẽ khung mở đầu"   # film keyframe_status while face-lock stills are drawn
 _NAME = re.compile(r"^[0-9A-Za-z._-]{1,80}$")
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 _LOOPBACK = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
@@ -182,7 +184,36 @@ class Studio:
         faceqc container is not running)."""
         info = qc.check(path)
         likeness.check_clip(self.lib, self.faceqc, path)
+        self._lock_voices(path.parent.parent.name.removeprefix("phim-"), {path.stem: path})
         return info
+
+    def _lock_voices(self, fid: str, clips: dict[str, Path]) -> None:
+        """Khoá giọng: a speaker's first rendered line (their pilot, see films.voice_pilots) gives
+        the voice every later line of theirs carries. Runs inside the verify hook, before the pilot
+        counts as done, so the lines waiting for it get the voice before they are sent."""
+        try:
+            film = self.lib.film(fid)
+        except (LookupError, OSError, ValueError):
+            return   # not a film batch
+        caught = False
+        for key, job in voice_pilots(self.lib, film).items():
+            clip = clips.get(job)
+            if not (clip and clip.is_file() and probe(clip).has_audio):
+                continue
+            name = next(s["speaker"] for e in film["episodes"] for s in e["scenes"]
+                        if (s.get("speaker") or "").lower() == key)
+            try:
+                capture_voice(self.lib, fid, name, clip, job)
+                caught = True
+            except (FactoryError, OSError) as exc:
+                self._say(Library.batch_name(fid))(f"Không tách được giọng {name}: {_show_error(str(exc))}")
+        if caught:   # waiting lines now carry the voice ([音频1]); finished ones show as edited
+            store = Store(self.s.db_path)
+            try:
+                store.sync(Library.batch_name(fid), scene_specs(self.lib, self.lib.film(fid), self.samples),
+                           keep_done=True)
+            finally:
+                store.close()
 
     def _chore(self, key: str, fn: Callable[[], object], again: Callable[[], object] | None = None,
                waiting: Callable[[str], object] | None = None,
@@ -254,7 +285,9 @@ class Studio:
             if film.get("script_status") == "writing" or (
                     film.get("script_status") == "failed" and (film.get("script_error") or "").startswith("Studio đã tắt")):
                 self._resume_script(film)
-            if (film.get("keyframe_status") or "").startswith("Đang"):
+            if film.get("face_lock_todo"):
+                self.render_film(fid)                           # finish the face-lock stills, then render
+            elif (film.get("keyframe_status") or "").startswith("Đang"):
                 self.film_action(fid, "keyframes", {})          # draws only the missing ones
             ident = film.get("identity_status") or ""
             if ident.startswith("Đang đọc"):
@@ -366,7 +399,8 @@ class Studio:
                 if stop.is_set() or not store.counts(batch)["pending"]:
                     break
         except Exception as exc:  # keep the server alive; show the reason in the UI
-            say(f"✗ Lỗi: {exc}")
+            traceback.print_exc()    # the Studio window keeps where it broke
+            say(f"✗ Lỗi: {exc or type(exc).__name__} (Bấm Chạy tiếp để thử lại)")
         finally:
             store.close()
 
@@ -1315,15 +1349,22 @@ class Studio:
         if pending and (self.running(batch) or batch not in self.paused()):
             self.start(batch, self.s.output_dir)
 
-    def redo_stale(self, fid: str) -> dict:
-        film = self._migrate(self.lib.film(fid))
+    def redo_stale(self, fid: str, lock: bool = True) -> dict:
         batch = Library.batch_name(fid)
+        self._lock_voices(fid, {j: Path(o) for j, (st, o) in self._statuses(batch).items() if st == "done" and o})
+        film = self._migrate(ensure_scene_ids(self.lib, self.lib.film(fid)))
         specs = {s.job_id: s for s in scene_specs(self.lib, film, self.samples)}
         store = Store(self.s.db_path)
         try:
             hashes = store.hashes(batch)
-            stale = [j for j, r in ((r.job_id, r) for r in store.rows(batch, "done"))
-                     if j in specs and hashes.get(j) != specs[j].spec_hash()]
+            done = [r.job_id for r in store.rows(batch, "done")]
+            stale = [j for j in done if j in specs and hashes.get(j) != specs[j].spec_hash()]
+            todo = keyframe_todo(self.lib, film, set(done) - set(stale)) if lock and stale else []
+            if todo and not self._busy(f"keyframes-{fid}"):   # redone shots get their face-lock stills first
+                self.lib.update_film(fid, keyframe_status=f"{FACE_LOCK} 0/{len(todo)}")
+                self._chore(f"keyframes-{fid}", lambda: self._face_lock(fid, todo),
+                            done=lambda: self.redo_stale(fid, lock=False))
+                return {"redo": len(stale), "keyframes": len(todo)}
             for job in stale:
                 store.redo(batch, specs[job])
         finally:
@@ -1536,7 +1577,7 @@ class Studio:
         log = self.logs.setdefault(batch, deque(maxlen=200))
         return lambda msg: log.append(f"{time.strftime('%H:%M:%S')} {msg}")
 
-    KEYFRAME_WORKERS = 2   # face-lock stills drawn at once before a film renders
+    KEYFRAME_WORKERS = 2   # face-lock stills drawn at once before a film renders (status starts with FACE_LOCK)
 
     def render_film(self, fid: str) -> dict:
         film = self._migrate(self.lib.film(fid))
@@ -1545,31 +1586,49 @@ class Studio:
         batch = Library.batch_name(fid)
         store = Store(self.s.db_path)
         try:
-            done = {j for j, (st, _o) in store.status_map(batch).items() if st == "done"}
+            done = {j for j, (st, _o) in store.status_map(batch).items() if st in ("done", "running")}
         finally:
             store.close()
+        self._lock_voices(fid, {j: Path(o) for j, (st, o) in self._statuses(batch).items() if st == "done" and o})
+        film = self.lib.film(fid)
         todo = keyframe_todo(self.lib, ensure_scene_ids(self.lib, film), done)
-        if todo:   # khoá mặt: every new shot with people starts from a face-checked still
-            self.lib.update_film(fid, keyframe_status=f"Khoá mặt: đang vẽ khung mở đầu 0/{len(todo)}")
+        if todo and not self._busy(f"keyframes-{fid}"):   # khoá mặt: new shots with people start from a checked still
+            self.lib.update_film(fid, keyframe_status=f"{FACE_LOCK} 0/{len(todo)}")
             self._chore(f"keyframes-{fid}", lambda: self._face_lock(fid, todo), done=lambda: self._render_now(fid))
             return {"batch": batch, "scenes": 0, "keyframes": len(todo)}
+        if film.get("face_lock_todo"):
+            self.lib.update_film(fid, face_lock_todo=None)
         return self._render_now(fid)
 
+    def _statuses(self, batch: str) -> dict[str, tuple[str, str | None]]:
+        store = Store(self.s.db_path)
+        try:
+            return store.status_map(batch)
+        finally:
+            store.close()
+
+    def _busy(self, key: str) -> bool:
+        return bool((t := self.chores.get(key)) and t.is_alive())
+
     def _face_lock(self, fid: str, todo: list[str]) -> None:
-        """Draw the missing first frames in parallel; a scene whose still fails renders without one."""
+        """Draw the missing first frames in parallel; a scene whose still fails renders without one.
+        `face_lock_todo` on the film tells recover() to finish this (make_keyframes rewrites the status)."""
+        self.lib.update_film(fid, face_lock_todo=todo)
         count = [0]
 
         def one(sid: str) -> None:
             try:
-                make_keyframes(self.lib, self.slow, fid, [sid], score=self._keyframe_score)
-            except (ApiError, FactoryError, OSError, ValueError):
+                # drawn meanwhile ("Vẽ phân cảnh"): keep that still, a render may already use it
+                if not find_scene(self.lib.film(fid), sid)[2].get("keyframe"):
+                    make_keyframes(self.lib, self.slow, fid, [sid], score=self._keyframe_score)
+            except (ApiError, FactoryError, OSError, LookupError, ValueError):
                 pass
             with self.lock:
                 count[0] += 1
-            self.lib.update_film(fid, keyframe_status=f"Khoá mặt: đang vẽ khung mở đầu {count[0]}/{len(todo)}")
+            self.lib.update_film(fid, keyframe_status=f"{FACE_LOCK} {count[0]}/{len(todo)}")
         with ThreadPoolExecutor(self.KEYFRAME_WORKERS) as pool:
             list(pool.map(one, todo))
-        self.lib.update_film(fid, keyframe_status="")
+        self.lib.update_film(fid, keyframe_status="", face_lock_todo=None)
 
     def _render_now(self, fid: str) -> dict:
         film = self._migrate(self.lib.film(fid))
@@ -1591,16 +1650,23 @@ class Studio:
         batch = Library.batch_name(fid)
         if action in ("redo", "take"):
             job = add_take(self.lib, fid, sid) if action == "take" else str(body.get("job") or base_job(e + 1, scene))
-            film = self.lib.film(fid)
-            spec = next((s for s in scene_specs(self.lib, film, self.samples) if s.job_id == job), None)
-            if not spec:
-                raise LookupError(job)
-            store = Store(self.s.db_path)
-            try:
-                store.redo(batch, spec)
-            finally:
-                store.close()
-            self.start(batch, self.s.output_dir)
+
+            def redo() -> None:
+                spec = next((s for s in scene_specs(self.lib, self.lib.film(fid), self.samples) if s.job_id == job), None)
+                if not spec:
+                    raise LookupError(job)
+                store = Store(self.s.db_path)
+                try:
+                    store.redo(batch, spec)
+                finally:
+                    store.close()
+                self.start(batch, self.s.output_dir)
+            key = f"keyframes-{fid}-{sid}"   # one chore per scene: several redos each get their still
+            if sid in keyframe_todo(self.lib, film, set()) and not self._busy(key):
+                self.lib.update_film(fid, keyframe_status=f"{FACE_LOCK} 0/1")
+                self._chore(key, lambda: self._face_lock(fid, [sid]), done=redo)
+                return {"job": job}
+            redo()
             return {"job": job}
         if action == "pick":
             pick_take(self.lib, fid, sid, str(body.get("job") or "") or None)
@@ -1621,6 +1687,9 @@ class Studio:
             return {"ok": True}
         if action == "clear-keyframe":
             clear_keyframe(self.lib, fid, sid)
+            return {"ok": True}
+        if action == "keyframe-photo":   # open on the character's real photo (keeps the face best)
+            photo_keyframe(self.lib, self.faceqc, fid, sid)
             return {"ok": True}
         if action == "voice":
             name = str(body.get("character") or scene.get("speaker") or "")
@@ -2141,6 +2210,14 @@ class StudioServer(ThreadingHTTPServer):
     ES module stops the whole app, and the page sat on "Đang kết nối"."""
     request_queue_size = 128
     daemon_threads = True
+    # Windows lets a second process bind a port already in use when SO_REUSEADDR is set, so two
+    # Studios could run at once and both send every job to Muse. Ask for the port exclusively.
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def serve(settings: Settings, port: int = 18620, open_browser: bool = True, lan: bool = False) -> None:
