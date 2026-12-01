@@ -1,9 +1,9 @@
 // Vector AI front end. No framework: small render helpers + polling.
 import { $, QUICK, titles, h, api, toast, clock, batchLabel, renderOnce, videoEl, videoTile,
-         workingTile, failedTile, shortError, openPlayer, readImage, automated } from "./core.js";
+         workingTile, failedTile, shortError, openPlayer, readImage, automated, castPicker } from "./core.js";
 import { refreshFilms, refreshCharacters } from "./films.js";
 import { refreshSamples } from "./samples.js";
-import { initBatch, loadDraft, refreshMedia } from "./batch.js";
+import { initBatch, loadDraft, refreshMedia, reloadBatchCast } from "./batch.js";
 import { refreshCampaigns } from "./campaign.js";
 
 const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "quang-cao", "thu-vien", "tai-khoan"];
@@ -28,6 +28,8 @@ function show(route) {
   state.arg = arg || null;
   document.querySelectorAll("dialog[open]").forEach((d) => d.close());
   for (const v of VIEWS) $(`#view-${v}`).hidden = v !== state.view;
+  if (state.view === "tao") quickPicker.reload();     // characters may have been added meanwhile
+  if (state.view === "loat") reloadBatchCast();
   document.querySelectorAll(".nav a").forEach((a) => {
     if (a.dataset.view === state.view) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -218,6 +220,12 @@ function renderRefs() {
   box.replaceChildren(...all);
 }
 
+// characters: picked chips + names typed in the prompt keep their faces (server does the same match)
+const quickCast = new Set();
+const quickPicker = castPicker($("#quick-cast"), quickCast, { text: () => $("#prompt").value });
+let castTimer = 0;
+$("#prompt").addEventListener("input", () => { clearTimeout(castTimer); castTimer = setTimeout(quickPicker.render, 250); });
+
 $("#prompt").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("#composer").requestSubmit();
 });
@@ -231,13 +239,14 @@ $("#composer").addEventListener("submit", async (e) => {
   btn.disabled = true;
   try {
     const res = await api("/api/quick", { prompt, aspect: state.aspect, duration: state.duration,
-                                          count: state.count, images: state.refs,
+                                          count: state.count, images: state.refs, cast: [...quickCast],
                                           media: state.media.map((m) => m.id),
                                           docs: docs.map((d) => ({ name: d.name, text: d.text })) });
-    toast(docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
+    const kept = res.cast?.length ? ` Giữ mặt: ${res.cast.join(", ")}.` : "";
+    toast((docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
       : res.parts ? `Muse đang chia thành ${res.parts} đoạn. Video sẵn sàng sau khoảng ${res.parts * 2} phút.`
       : res.ids.length > 1 ? `Đã gửi ${res.ids.length} bản. Mỗi bản mất khoảng 2 phút.`
-      : "Đã gửi. Video sẵn sàng sau khoảng 2 phút.");
+      : "Đã gửi. Video sẵn sàng sau khoảng 2 phút.") + kept);
     refreshCreate();
   } catch (err) { toast(err.message, true); }
   finally { btn.disabled = false; }

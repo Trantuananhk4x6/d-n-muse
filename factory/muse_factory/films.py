@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import identity
-from .characters import face_refs, voice_ref
+from .characters import face_refs, image_count, lock_block, lock_line, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .jobs import ASPECTS, JobSpec
@@ -320,14 +320,7 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
             tokens = "".join(f"[图{offset + faces + k + 1}]" for k in range(len(refs)))
             faces += len(refs)
             images.extend(refs)
-            # reference scope: the photo gives the person; a written look overrides the photo's clothes
-            scope = (f" Từ {tokens} chỉ lấy mặt, tóc, da, vóc dáng; quần áo theo mô tả trên, không theo quần áo "
-                     f"hay nền trong ảnh." if look else
-                     f" Từ {tokens} lấy mặt, tóc, da, vóc dáng và giữ quần áo như trong ảnh; bỏ qua nền ảnh.")
-            lines.append(f"KHOÁ NHÂN VẬT {person['name']}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật "
-                         f"(cùng loài, khung mặt, mắt, mũi, miệng, lông mày, cằm, nốt ruồi, kiểu tóc/lông, màu da, "
-                         f"tuổi, vóc dáng; không làm đẹp, không trẻ hoá, không đổi dân tộc; con vật hay đồ vật thì "
-                         f"giữ nguyên, không biến thành người).{outfit}{scope} Giữ nguyên suốt bối cảnh.")
+            lines.append(lock_line(person["name"], tokens, look))
         elif look:
             lines.append(f"NHÂN VẬT {person['name']}:{outfit} Giữ đúng như vậy ở mọi cảnh.")
     face = expression(scene) if people else ""
@@ -494,9 +487,7 @@ def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) 
             common = dict(aspect=film["aspect"], duration=duration, images=tuple(refs),
                           after=prev if chain else "", chain=chain)
             specs.append(JobSpec(job_id=job, prompt=prompt, group=f"tap{e_no:02d}", order=s_no, **common))
-            body, sep, rules = prompt.rpartition("
-
-")   # take note before the hard-constraints paragraph
+            body, sep, rules = prompt.rpartition("\n\n")   # take note before the hard-constraints paragraph
             for k, take in enumerate(scene.get("takes") or [], start=2):
                 note = f" PHIÊN BẢN {k}: cùng nội dung, diễn xuất và góc máy khác một chút."
                 specs.append(JobSpec(job_id=take, order=s_no, group="",
@@ -696,11 +687,16 @@ def plan_beats(client: MuseClient, prompt: str, parts: int, seconds: int) -> lis
 
 
 def long_specs(prompt: str, aspect: str, seconds: int, images: tuple[str, ...], base_id: str,
-               beats: list[str], extra: str = "") -> list[JobSpec]:
+               beats: list[str], extra: str = "",
+               people: list[tuple[str, str, tuple[str, ...]]] | None = None) -> list[JobSpec]:
     """Part 1 carries the reference images; each later part continues from the previous
-    part's last frame (the runner drops the ⟦…⟧ line when that frame is missing)."""
+    part's last frame (the runner drops the ⟦…⟧ line when that frame is missing).
+    people (characters.cast_people): their face photos ride along on EVERY part, after the
+    user's images on part 1 and after the chained frame on later parts, so a face is never
+    rebuilt from a previous frame alone (that is how long videos forgot faces)."""
     durations = long_parts(seconds)
     n = len(durations)
+    first_images = image_count(images)
     specs: list[JobSpec] = []
     for i, dur in enumerate(durations, start=1):
         lines = [f"Đoạn {i}/{n} của một video liền mạch dài {seconds} giây.",
@@ -709,8 +705,10 @@ def long_specs(prompt: str, aspect: str, seconds: int, images: tuple[str, ...], 
             lines.append("⟦[图1] là khung hình cuối của đoạn trước: bắt đầu từ đúng khung đó, "
                          "nối tiếp liền mạch hành động, bối cảnh và ánh sáng.⟧")
         lines.append(f"ĐOẠN NÀY: {beats[i - 1] if i - 1 < len(beats) else GENERIC_BEAT}")
+        faces, locks = lock_block(people or [], first_images if i == 1 else 1)
+        lines.extend(locks)
         specs.append(JobSpec(job_id=f"{base_id}-d{i:02d}", prompt="\n".join(lines), aspect=aspect, duration=dur,
-                             images=images if i == 1 else (), group=base_id, order=i, extra=extra,
+                             images=(images if i == 1 else ()) + tuple(faces), group=base_id, order=i, extra=extra,
                              after=f"{base_id}-d{i - 1:02d}" if i > 1 else "", chain=i > 1))
     return specs
 

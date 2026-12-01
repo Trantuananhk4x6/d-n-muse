@@ -10,7 +10,8 @@ Calibrated on 28 real Muse clips (2026-12-01): typical scores 0.15-0.45, OpenCV'
 line is 0.36, so Muse rarely keeps a face exactly. A hard threshold would reject a third of all
 clips and burn quota, hence: reject only a clear miss (< REJECT_BELOW) and only once per job.
 
-The check is optional: no container, no film, no expected people or no large face -> pass.
+The check is optional: no container, no expected people or no large face -> pass. Quick videos,
+batches and sample remakes are checked too when they were given library characters (cast.json).
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .characters import face_refs
+from .characters import crop_name, face_refs
+from .jsonfile import read_json, write_json
 from .films import find_scene
 from .library import Library
 from .media import require
@@ -38,6 +40,7 @@ MIN_FACES = 4          # need this many large faces before judging (wide shots p
 FPS = 2.0              # frames sampled per second of clip
 MIN_FACE_PX = 80       # faces smaller than this are too small to judge
 JOB_RE = re.compile(r"^t(\d{2})-(s[0-9a-f]{6})(?:-b\d+)?$")
+CAST_FILE = "cast.json"   # non-film batches: {job_id: [character ids]} next to clips/
 
 
 class FaceQC:
@@ -66,6 +69,67 @@ class FaceQC:
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read())
+
+    def crop(self, photo: Path) -> bytes | None:
+        """Tight portrait crop (JPEG) around the largest face of a photo; None = no face."""
+        body = json.dumps({"image": base64.b64encode(Path(photo).read_bytes()).decode()}).encode()
+        req = urllib.request.Request(self.url + "/crop", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            face = json.loads(resp.read()).get("face")
+        return base64.b64decode(face) if face else None
+
+
+def crop_faces(lib: Library, qc: FaceQC, cid: str) -> dict:
+    """Make the missing face crops of a character's photos (mat-photoN.jpg). Photos without a
+    clear face (a product, a pet seen from behind) simply get none. No faceqc -> no-op."""
+    char = lib.character(cid)
+    folder = lib.char_dir(cid)
+    # "" = checked, no clear face in that photo (remembered so it is not sent again)
+    faces = {p: c for p, c in (char.get("faces") or {}).items() if c == "" or (folder / c).is_file()}
+    todo = [p for p in char.get("photos") or [] if p not in faces and (folder / p).is_file()]
+    if not todo or not qc.available():
+        return char
+    for photo in todo:
+        try:
+            raw = qc.crop(folder / photo)
+        except (OSError, urllib.error.URLError, ValueError):
+            return char  # the checker failing must never block anything
+        if raw:
+            (folder / crop_name(photo)).write_bytes(raw)
+        faces[photo] = crop_name(photo) if raw else ""
+    fresh = lib.character(cid)  # photos may have changed meanwhile
+    return lib.update_character(cid, faces={p: c for p, c in faces.items() if p in (fresh.get("photos") or [])})
+
+
+def save_cast(batch_folder: Path, jobs: dict[str, list[str]]) -> None:
+    """Remember which library characters each job of a non-film batch should show."""
+    path = batch_folder / CAST_FILE
+    try:
+        known = read_json(path)
+    except (OSError, ValueError):
+        known = {}
+    if not isinstance(known, dict):
+        known = {}
+    known.update({job: list(cids) for job, cids in jobs.items()})
+    batch_folder.mkdir(parents=True, exist_ok=True)
+    write_json(path, {job: cids for job, cids in known.items() if cids})
+
+
+def batch_people(lib: Library, batch_folder: Path, job: str) -> dict[str, list[Path]]:
+    """Expected faces of a quick / batch / remake clip, from its batch's cast.json."""
+    try:
+        cids = (read_json(batch_folder / CAST_FILE) or {}).get(job) or []
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out: dict[str, list[Path]] = {}
+    for cid in cids:
+        if _exists(lib, cid):
+            char = lib.character(cid)
+            refs = face_refs(lib, char, 3)
+            if refs:
+                out[char["name"]] = [Path(r) for r in refs]
+    return out
 
 
 def sample_frames(clip: Path, folder: Path, fps: float = FPS, limit: int = 24) -> list[Path]:
@@ -123,17 +187,21 @@ def judge(summary: dict, rejected: int = 0) -> str | None:
 
 
 def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
-    """Score one rendered film clip; raise ValueError when its faces clearly drifted."""
+    """Score one rendered clip; raise ValueError when its faces clearly drifted. Film clips
+    know their people from the scene, other batches from their cast.json."""
     batch, job = clip.parent.parent.name, clip.stem
     m = JOB_RE.match(job)
-    if not batch.startswith("phim-") or not m:
+    if batch.startswith("phim-") and m:
+        try:
+            film = lib.film(batch[5:])
+            _e, _s, scene = find_scene(film, m.group(2))
+        except LookupError:
+            return None
+        people = expected_people(lib, film, scene)
+    elif not batch.startswith("phim-"):
+        people = batch_people(lib, clip.parent.parent, job)
+    else:
         return None
-    try:
-        film = lib.film(batch[5:])
-        _e, _s, scene = find_scene(film, m.group(2))
-    except LookupError:
-        return None
-    people = expected_people(lib, film, scene)
     if not people or not qc.available():
         return None
     with tempfile.TemporaryDirectory() as tmp:

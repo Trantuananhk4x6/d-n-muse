@@ -33,7 +33,7 @@ from .claude import ClaudeWriter
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
 from .errors import FactoryError, vi_reason
-from .characters import (ANGLES, add_photos, clear_voice, delete_image, make_angles, new_character, set_voice,
+from .characters import (ANGLES, add_photos, cast_people, find_cast, image_count, lock_block, clear_voice, delete_image, make_angles, new_character, set_voice,
                          voice_from_clip)
 from . import identity, publish
 from . import likeness, qc
@@ -251,6 +251,7 @@ class Studio:
             elif ident.startswith("Đang"):
                 self.film_action(fid, "identity-draw", {})      # draws only the missing ones
         for char in self.lib.characters():
+            self.crop_faces(char["id"])          # older characters, or faceqc was down when added
             if char.get("sheet_status") == "working":
                 done = {a["view"] for a in char.get("angles") or []}
                 self.make_angles(char["id"], [k for k, *_ in ANGLES if k not in done] or None)
@@ -468,19 +469,44 @@ class Studio:
         prompt = batchlib.to_muse_tokens(prompt)       # [Video 1] -> [视频1] etc.
         count = max(1, min(int(body.get("count") or 1), 8))
         stamp = time.strftime("%m%d-%H%M%S")
-        if duration > CLIP_SECONDS or source:   # documents: Muse reads them first (background)
-            return self._quick_long(prompt, aspect, duration, images, count, stamp, refs_dir, source)
-        specs = [JobSpec(job_id=f"{stamp}-{i + 1}" if count > 1 else stamp, prompt=prompt,
-                         aspect=aspect, duration=duration, images=images,
+        cast = self._cast(body.get("cast"), prompt)
+        long = duration > CLIP_SECONDS or bool(source)
+        # later parts of a long video carry the chained frame instead of the user's media
+        budget = batchlib.MAX_REFS - (max(len(images), 1) if long else len(images))
+        if cast and budget <= 0:
+            raise FactoryError("Đã đủ 10 tư liệu, hãy bớt ảnh/video đính kèm để còn chỗ cho mặt nhân vật")
+        people = cast_people(self.lib, cast, budget)
+        if long:   # documents: Muse reads them first (background)
+            return self._quick_long(prompt, aspect, duration, images, count, stamp, refs_dir, source,
+                                    people, [c["id"] for c in cast])
+        faces, locks = lock_block(people, image_count(images))
+        text = prompt + ("\n\n" + "\n".join(locks) if locks else "")
+        specs = [JobSpec(job_id=f"{stamp}-{i + 1}" if count > 1 else stamp, prompt=text,
+                         aspect=aspect, duration=duration, images=images + tuple(faces),
                          extra="" if count == 1 else f"Phiên bản {i + 1}")
                  for i in range(count)]
+        if cast:
+            likeness.save_cast(batch_dir(self.s, QUICK), {sp.job_id: [c["id"] for c in cast] for sp in specs})
         store = Store(self.s.db_path)
         try:
             store.sync(QUICK, specs)
         finally:
             store.close()
         self.start(QUICK, refs_dir)
-        return {"batch": QUICK, "ids": [s.job_id for s in specs]}
+        return {"batch": QUICK, "ids": [s.job_id for s in specs], "cast": [c["name"] for c in cast]}
+
+    MAX_CAST = 4   # more faces than this per video and Muse starts mixing them up
+
+    def _cast(self, picked: object, text: str) -> list[dict]:
+        """Library characters for one prompt: the ones it names ("Lan", "@Lan") lead, then those
+        picked in the form. Unknown ids are ignored (the character may have been deleted)."""
+        chars = self.lib.characters()
+        by_id = {c["id"]: c for c in chars}
+        out = find_cast(text, chars)
+        for cid in picked if isinstance(picked, list) else []:
+            if str(cid) in by_id and by_id[str(cid)] not in out:
+                out.append(by_id[str(cid)])
+        return out[:self.MAX_CAST]
 
     # long quick videos: Muse splits the idea into beats (slow chat call, so in the background),
     # then the parts render chained and join_groups glues them into final/<id>.mp4
@@ -500,7 +526,8 @@ class Studio:
             write_json(self._long_path(), meta, indent=None)
 
     def _quick_long(self, prompt: str, aspect: str, seconds: int, images: tuple[str, ...],
-                    count: int, stamp: str, refs_dir: Path, source: str = "") -> dict:
+                    count: int, stamp: str, refs_dir: Path, source: str = "",
+                    people: list | None = None, cids: list[str] | None = None) -> dict:
         """source: text of attached documents, read by Muse only while planning the beats."""
         parts = len(long_parts(seconds))
         bases = [stamp if count == 1 else f"{stamp}-{i + 1}" for i in range(count)]
@@ -514,7 +541,9 @@ class Studio:
                     beats = plan_beats(self.slow, prompt + source, parts, seconds)
                     beats = [prompt if b == prompt + source else b for b in beats]  # chat failed: no doc dump
                     specs = long_specs(prompt, aspect, seconds, images, base, beats,
-                                       extra="" if count == 1 else f"Phiên bản {i + 1}")
+                                       extra="" if count == 1 else f"Phiên bản {i + 1}", people=people)
+                    if cids:
+                        likeness.save_cast(batch_dir(self.s, QUICK), {sp.job_id: cids for sp in specs})
                     store = Store(self.s.db_path)
                     try:
                         store.sync(QUICK, specs)
@@ -524,7 +553,7 @@ class Studio:
                     self._set_long(base, planning=False)
                 self.start(QUICK, refs_dir)
         self._chore(f"long-{stamp}", plan)
-        return {"batch": QUICK, "ids": bases, "parts": parts}
+        return {"batch": QUICK, "ids": bases, "parts": parts, "cast": [p[0] for p in people or []]}
 
     # ---- batch builder: media tray + rows -------------------------------------
     def _media_view(self, item: dict) -> dict:
@@ -574,8 +603,21 @@ class Studio:
         if not name or not _NAME.match(name) or name == QUICK or name.startswith(("phim-", "tt-")):
             raise FactoryError("Tên lô chỉ gồm chữ không dấu, số, - hoặc _")
         rows = body.get("rows")
-        specs = batchlib.build_specs(self.s, rows, join=bool(body.get("join")), chain=bool(body.get("chain")))
-        draft = {"rows": rows, "join": bool(body.get("join")), "chain": bool(body.get("chain"))}
+        picked = [str(c) for c in body.get("cast") or []] if isinstance(body.get("cast"), list) else []
+        chars = self.lib.characters()
+
+        def lock(prompt: str, offset: int, budget: int) -> tuple[list[str], list[str], list[str]]:
+            named = find_cast(prompt, chars)   # a row naming people uses just them
+            cast = named[:self.MAX_CAST] if named else self._cast(picked, "")
+            faces, lines = lock_block(cast_people(self.lib, cast, budget), offset)
+            return faces, lines, [c["id"] for c in cast]
+
+        jobs_cast: dict[str, list[str]] = {}
+        specs = batchlib.build_specs(self.s, rows, join=bool(body.get("join")), chain=bool(body.get("chain")),
+                                     lock=lock, cast_out=jobs_cast)
+        if jobs_cast:
+            likeness.save_cast(batch_dir(self.s, name), jobs_cast)
+        draft = {"rows": rows, "join": bool(body.get("join")), "chain": bool(body.get("chain")), "cast": picked}
         write_json(JOBS_DIR / f"{name}.lo.json", draft)        # lets the editor reopen and tweak the batch
         store = Store(self.s.db_path)
         try:
@@ -620,7 +662,14 @@ class Studio:
             duration = max(1, min(10, int(body.get("duration") or 10)))
         except (TypeError, ValueError):
             duration = 10
-        return aspect, duration, str(body.get("brief") or "")
+        brief = str(body.get("brief") or "")
+        cast = self._cast(body.get("cast"), "")
+        if cast:   # the writer must name them: a named character gets its face locked when rendering
+            people = ", ".join(c["name"] + (f" ({c['description'][:80]})" if c.get("description") else "")
+                               for c in cast)
+            brief = (f"Nhân vật có sẵn: {people}. Khi cảnh có người, gọi đúng tên các nhân vật này trong prompt "
+                     "(không tả lại khuôn mặt, ảnh thật được gắn tự động). " + brief)   # first: brief is cut at 600
+        return aspect, duration, brief
 
     def batch_ideas(self, body: dict) -> dict:
         aspect, duration, brief = self._batch_shape(body)
@@ -921,7 +970,12 @@ class Studio:
             set_voice(self.lib, char["id"], *_decode_audio(body["voice"]))
         if body.get("angles", True):
             self.make_angles(char["id"])
+        self.crop_faces(char["id"])
         return self._char_view(self.lib.character(char["id"]))
+
+    def crop_faces(self, cid: str) -> None:
+        """Tight face crops of the user's photos (faceqc, CPU, no Muse quota), in the background."""
+        self._chore(f"crop-{cid}", lambda: likeness.crop_faces(self.lib, self.faceqc, cid))
 
     def make_angles(self, cid: str, views: list[str] | None = None) -> dict:
         self.lib.character(cid)
@@ -944,6 +998,7 @@ class Studio:
             self.lib.update_character(cid, **changes)
         elif verb == "photos":
             add_photos(self.lib, cid, [_decode_image(u) for u in (body.get("photos") or [])[:8]])
+            self.crop_faces(cid)
         elif verb == "image-delete":
             delete_image(self.lib, cid, str(body.get("name") or ""))
         elif verb == "voice":
@@ -1413,18 +1468,16 @@ class Studio:
         return {"ok": True}
 
     def remake(self, fid: str, sid: str, body: dict) -> dict:
-        faces = []
-        for cid in (body.get("cast") or [])[:3]:
-            char = self.lib.character(str(cid))
-            refs = self.lib.character_refs(char)
-            if refs:
-                faces.append((char["name"], char.get("description") or "", refs[0]))
         instruction = str(body.get("instruction") or "")[:1200]
+        cast = self._cast(body.get("cast"), instruction)[:3]
+        faces = cast_people(self.lib, cast, 6)   # [视频1] segment + chained frame leave room for 2 each
         specs = remake_specs(self.samples, fid, sid, faces, instruction,
                              keep_dialogue=bool(body.get("keep_dialogue", True)),
                              chain=bool(body.get("chain", True)))
         sample = self.samples.sample(fid, sid)
         batch = f"tt-{sid}-{len(sample.get('remakes') or []) + 1}"
+        if cast:
+            likeness.save_cast(batch_dir(self.s, batch), {sp.job_id: [c["id"] for c in cast] for sp in specs})
         store = Store(self.s.db_path)
         try:
             store.sync(batch, specs)

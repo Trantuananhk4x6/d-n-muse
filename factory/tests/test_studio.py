@@ -130,6 +130,29 @@ class StudioHttpTest(unittest.TestCase):
         lib = json.loads(self.call("/api/library")[1])["items"]
         self.assertEqual(len(lib), 1)
 
+    def test_quick_and_batch_recognise_library_characters(self) -> None:
+        from muse_factory.characters import new_character
+        lan = new_character(self.studio.lib, "Lan", "áo dài trắng", [(base64.b64decode("iVBORw0KGgo="), ".png")])
+        code, body, _ = self.call("/api/quick", {"prompt": "Lan uống cà phê", "images": [PNG]})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["cast"], ["Lan"])            # named in the prompt: recognised
+        deadline = time.time() + 10
+        while time.time() < deadline and not self.fake.created:
+            time.sleep(0.05)
+        sent = self.fake.created[0]
+        self.assertEqual(len(sent["images"]), 2)                       # user image, then Lan's face
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图2],", sent["prompt"])
+        cast = json.loads((self.settings.output_dir / "nhanh" / "cast.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(cast.values()), [[lan["id"]]])           # face QC knows whom to expect
+
+        rows = [{"prompt": "Cô gái đi dạo"}, {"prompt": "Bầu trời"}]
+        with mock.patch.object(studio_mod, "JOBS_DIR", Path(self.tmp.name) / "jobs"):
+            code, body, _ = self.call("/api/batches/build", {"name": "lo-nv", "rows": rows, "start": False,
+                                                             "cast": [lan["id"], "khong-co"]})
+        self.assertEqual(code, 200, body)
+        cast = json.loads((self.settings.output_dir / "lo-nv" / "cast.json").read_text(encoding="utf-8"))
+        self.assertEqual(cast, {"d001": [lan["id"]], "d002": [lan["id"]]})   # picked cast on every row
+
     def test_upload_batch_reports_csv_errors(self) -> None:
         with mock.patch.object(studio_mod, "JOBS_DIR", Path(self.tmp.name) / "jobs"):
             code, body, _ = self.call("/api/batches", {"name": "lo-1", "csv": "id,prompt\na,\n"})

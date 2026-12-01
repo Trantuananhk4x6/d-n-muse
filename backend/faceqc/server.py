@@ -3,6 +3,9 @@
 POST /score {"people": {"Lan": [b64 jpg, ...], ...}, "frames": [b64 jpg, ...], "min_face": 80}
 -> {"refs": {"Lan": 2, ...},                       # reference photos where a face was found
     "faces": [{"frame": 0, "size": 212, "best": "Lan", "score": 0.61, "scores": {"Lan": 0.61}}, ...]}
+POST /crop {"image": b64} -> {"face": b64 jpg | null, "size": 212}
+    tight square portrait around the largest face (forehead to chin plus hair), used as the
+    identity reference: one reference = one job, the face only, no clothes or background noise.
 GET /health -> {"ok": true}
 
 Scores are SFace cosine similarities (same person usually >= 0.36). Decisions stay in the factory.
@@ -22,6 +25,8 @@ MODELS = os.environ.get("FACEQC_MODELS", "/models")
 DETECT = os.path.join(MODELS, "face_detection_yunet_2023mar.onnx")
 RECOG = os.path.join(MODELS, "face_recognition_sface_2021dec.onnx")
 MAX_BODY = 64 * 1024 * 1024
+CROP_SCALE = 1.9    # crop side = largest face side x this
+CROP_PX = 768       # longest side of a crop
 
 
 def _image(b64: str) -> np.ndarray | None:
@@ -80,6 +85,28 @@ class Scorer:
         return {"refs": {k: len(v) for k, v in refs.items()}, "faces": result}
 
 
+    def crop(self, body: dict) -> dict:
+        img = _image(body.get("image") or "")
+        if img is None:
+            return {"face": None, "size": 0}
+        h, w = img.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, found = self.detector.detect(img)
+        faces = [f for f in (found if found is not None else []) if min(f[2], f[3]) >= 60]
+        if not len(faces):
+            return {"face": None, "size": 0}
+        x, y, fw, fh = (float(v) for v in max(faces, key=lambda f: f[2] * f[3])[:4])
+        side = min(max(fw, fh) * CROP_SCALE, w, h)          # hair, ears and chin inside the frame
+        cx, cy = x + fw / 2, y + fh * 0.42                      # a little headroom above the eyes
+        left = int(min(max(cx - side / 2, 0), w - side))
+        top = int(min(max(cy - side / 2, 0), h - side))
+        out = img[top:top + int(side), left:left + int(side)]
+        if out.shape[0] > CROP_PX:
+            out = cv2.resize(out, (CROP_PX, CROP_PX), interpolation=cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        return {"face": base64.b64encode(jpg.tobytes()).decode() if ok else None, "size": int(min(fw, fh))}
+
+
 import threading  # noqa: E402
 
 _local = threading.local()
@@ -104,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True}) if self.path == "/health" else self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/score":
+        if self.path not in ("/score", "/crop"):
             self._send(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length") or 0)
@@ -113,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = json.loads(self.rfile.read(length))
-            self._send(200, scorer().score(body))
+            self._send(200, scorer().crop(body) if self.path == "/crop" else scorer().score(body))
         except Exception as exc:  # report, never crash the server
             self._send(400, {"error": str(exc)[:300]})
 

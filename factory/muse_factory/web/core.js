@@ -173,3 +173,31 @@ $("#player-close").onclick = () => $("#player").close();
 $("#player").addEventListener("close", () => { const v = $("#player-video"); v.pause(); v.removeAttribute("src"); v.load(); });
 $("#player").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 
+
+// ---------- character picker (Tạo video, Hàng loạt) ----------
+// Library characters as chips. A chip lights up by itself when its name is in the prompt
+// ("Lan", "@Lan"): the server recognises the same names and attaches that face.
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const nameRe = (name) => new RegExp(`(^|[^\\p{L}\\p{N}_])@?${escRe(name)}(?![\\p{L}\\p{N}_])`, "iu");
+export function castPicker(box, picked, { text = () => "", onChange = () => {}, empty = "" } = {}) {
+  let chars = null;
+  const named = (c) => c.name.trim().length >= 2 && nameRe(c.name.trim()).test(text() || "");
+  const render = () => {
+    if (!chars) return;
+    for (const id of [...picked]) if (!chars.some((c) => c.id === id)) picked.delete(id);   // deleted since
+    box.replaceChildren(...(chars.length ? chars.map((c) => {
+      const auto = named(c) && !picked.has(c.id);
+      return h("button", { type: "button", class: "cast-option" + (auto ? " auto" : ""),
+        "aria-pressed": picked.has(c.id) || auto,
+        title: auto ? "Tự nhận vì tên có trong mô tả" : picked.has(c.id) ? "Bấm để bỏ" : "Bấm để giữ mặt nhân vật này",
+        onclick: () => { picked.has(c.id) ? picked.delete(c.id) : picked.add(c.id); render(); onChange(); } },
+        h("span", { class: "face sm" }, h("img", { src: c.photo_urls?.[0] || c.sheet_url, alt: "" })),
+        h("span", { text: c.name + (auto ? " · tự nhận" : "") }));
+    }) : [h("a", { class: "hint", href: "#nhan-vat", text: empty || "Chưa có nhân vật. Thêm ở mục Nhân vật để giữ mặt." })]));
+  };
+  const reload = async () => {
+    try { chars = (await api("/api/characters")).characters; } catch { chars = chars || []; }
+    render();
+  };
+  return { render, reload };
+}

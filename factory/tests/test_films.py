@@ -319,6 +319,14 @@ class FilmTest(unittest.TestCase):
         self.assertEqual({s.group for s in specs}, {"0101-1"})
         self.assertIn("⟦", specs[1].prompt)
         self.assertNotIn("[图1]", continuity_prompt(specs[1].prompt, has_frame=False))
+        # library characters: their faces ride on EVERY part, so a long video cannot forget them
+        people = [("Lan", "áo đỏ", ("lan.jpg",))]
+        locked = films.long_specs("quán cà phê", "9:16", 25, ("a.png", "b.mp4"), "0101-2", beats, people=people)
+        self.assertEqual(locked[0].images, ("a.png", "b.mp4", "lan.jpg"))
+        self.assertEqual([s.images for s in locked[1:]], [("lan.jpg",), ("lan.jpg",)])
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图2],", locked[0].prompt)
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图2],", locked[1].prompt)  # [图1] = frame
+        self.assertIn("chủ thể trong [图1],", continuity_prompt(locked[1].prompt, has_frame=False))
 
     def test_plan_beats_survives_muse_failure(self) -> None:
         client = mock.Mock(spec=MuseClient)

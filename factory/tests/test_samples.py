@@ -70,14 +70,16 @@ class AnalyseTest(unittest.TestCase):
 
         face = self.root / "lan.jpg"
         face.write_bytes(b"jpg")
-        specs = remake_specs(self.lib, folder["id"], sample["id"], [("Lan", "áo trắng", str(face))],
+        specs = remake_specs(self.lib, folder["id"], sample["id"], [("Lan", "áo trắng", (str(face),))],
                              "Thay cô gái bằng Lan", keep_dialogue=True, chain=True)
         self.assertEqual([s.job_id for s in specs], ["d001", "d002", "d003"])
         first, second = specs[0], specs[1]
         self.assertEqual(first.images[-1].replace("\\", "/").split("/")[-1], "seg001.mp4")
         self.assertIn("[图1]", first.prompt)              # face is image 1 in the first segment
         self.assertEqual((second.after, second.chain), ("d001", True))
-        self.assertIn("KHOÁ NHÂN VẬT Lan (áo trắng): giống hệt chủ thể trong [图2]", second.prompt)
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图2],", second.prompt)
+        self.assertIn("trang phục cố định: áo trắng", second.prompt)
+        self.assertIn("THAY NGƯỜI", second.prompt)   # the sample's own face must not win
         self.assertIn("chủ thể trong [图1]", continuity_prompt(second.prompt, has_frame=False))
         self.assertEqual({s.group for s in specs}, {"ban-moi"})
         self.assertEqual(specs[1].duration, 7)

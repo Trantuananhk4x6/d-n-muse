@@ -8,6 +8,7 @@ an audio reference ([音频1]) whenever the character speaks.
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Callable
@@ -18,6 +19,8 @@ from .library import Library, new_id as _new_id
 from .media import extract_audio, probe
 
 MAX_PHOTOS = 8
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")   # [图N] references
+CROP_PREFIX = "mat-"   # tight face crops of the user's photos (made by faceqc)
 VOICE_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
 
 # (key, label, prompt) -- the first one becomes the main "sheet" portrait
@@ -82,29 +85,118 @@ def delete_image(lib: Library, cid: str, name: str) -> dict:
     if not photos and not angles:
         raise FactoryError("Nhân vật phải còn ít nhất 1 ảnh")
     sheet = char.get("sheet") if char.get("sheet") != name else (angles[0]["file"] if angles else None)
+    faces = {p: c for p, c in (char.get("faces") or {}).items() if p != name}
     (lib.char_dir(cid) / name).unlink(missing_ok=True)
-    return lib.update_character(cid, photos=photos, angles=angles, sheet=sheet)
+    if (char.get("faces") or {}).get(name):
+        (lib.char_dir(cid) / char["faces"][name]).unlink(missing_ok=True)
+    return lib.update_character(cid, photos=photos, angles=angles, sheet=sheet, faces=faces)
 
 
 WIDE_SIZES = ("toàn cảnh", "flycam", "từ trên xuống", "góc cao")
 
 
+def crop_name(photo: str) -> str:
+    """File name of the tight face crop made from one of the user's photos."""
+    return f"{CROP_PREFIX}{Path(photo).stem}.jpg"
+
+
 def face_refs(lib: Library, char: dict, count: int = 1, size: str = "") -> list[str]:
     """Best face references for a shot. The user's own photos come first: they are the real
-    face, while the angles are Muse's redrawings and may have drifted. Angles only fill the
-    remaining slots, the one fitting the shot first (full body for wide shots)."""
+    face, while the angles are Muse's redrawings and may have drifted. Each photo's tight face
+    crop (when faceqc made one) goes right before it on close shots: an identity reference
+    should carry only the face, the full photo then adds hair, body and clothes. Wide shots
+    lead with the full photo. Angles only fill the remaining slots, the one fitting the shot
+    first (full body for wide shots)."""
     folder = lib.char_dir(char["id"])
     by_view = {a["view"]: a["file"] for a in char.get("angles") or []}
-    photos = list(char.get("photos") or [])
+    crops = char.get("faces") or {}
     wide = any(w in (size or "").lower() for w in WIDE_SIZES)
+    real: list[str | None] = []
+    for photo in char.get("photos") or []:
+        real += [photo, crops.get(photo)] if wide else [crops.get(photo), photo]
     angles = ([by_view.get("toan-than"), char.get("sheet")] if wide else [char.get("sheet")]) + [
         by_view.get("nghieng-trai"), by_view.get("nghieng-phai"), by_view.get("toan-than")]
-    order = [*photos, *angles]
+    order = [*real, *angles]
     seen: list[str] = []
     for name in order:
         if name and name not in seen and (folder / name).is_file():
             seen.append(name)
     return [str(folder / n) for n in seen[:count]]
+
+
+# ---- character lock for any prompt (films, Tạo video, Hàng loạt, Kho mẫu) ---------------
+def lock_line(name: str, tokens: str, look: str = "") -> str:
+    """The identity lock sentence for one person whose references are `tokens` ([图2][图3])."""
+    outfit = f" Ngoại hình và trang phục cố định: {look}." if look else ""
+    # reference scope: the photo gives the person; a written look overrides the photo's clothes
+    scope = (f" Từ {tokens} chỉ lấy mặt, tóc, da, vóc dáng; quần áo theo mô tả trên, không theo quần áo "
+             f"hay nền trong ảnh." if look else
+             f" Từ {tokens} lấy mặt, tóc, da, vóc dáng và giữ quần áo như trong ảnh; bỏ qua nền ảnh.")
+    return (f"KHOÁ NHÂN VẬT {name}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật "
+            f"(cùng loài, khung mặt, mắt, mũi, miệng, lông mày, cằm, nốt ruồi, kiểu tóc/lông, màu da, "
+            f"tuổi, vóc dáng; không làm đẹp, không trẻ hoá, không đổi dân tộc; con vật hay đồ vật thì "
+            f"giữ nguyên, không biến thành người).{outfit}{scope} Giữ nguyên suốt bối cảnh.")
+
+
+def find_cast(text: str, chars: list[dict]) -> list[dict]:
+    """Library characters named in a prompt ("Lan", "@Lan"), in order of first mention.
+    Whole words only and case-insensitive; a longer name wins over one it contains."""
+    hits: list[tuple[int, dict]] = []
+    taken: list[tuple[int, int]] = []
+    for char in sorted(chars, key=lambda c: -len(c.get("name") or "")):
+        name = (char.get("name") or "").strip()
+        if len(name) < 2:
+            continue
+        for m in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE):
+            if not any(a < m.end() and m.start() < b for a, b in taken):
+                hits.append((m.start(), char))
+                taken.append((m.start(), m.end()))
+                break
+    return [c for _, c in sorted(hits, key=lambda h: h[0])]
+
+
+def cast_people(lib: Library, chars: list[dict], budget: int,
+                size: str = "") -> list[tuple[str, str, tuple[str, ...]]]:
+    """(name, look, face reference paths) per character, sharing `budget` reference slots:
+    up to 3 each, at least 1; characters that no longer fit get no photo (text lock only)."""
+    if not chars:
+        return []
+    per = max(1, min(3, budget // len(chars))) if budget > 0 else 0
+    out, used = [], 0
+    for char in chars:
+        refs = face_refs(lib, char, per, size)[:max(0, budget - used)]
+        used += len(refs)
+        out.append((char["name"], char.get("description") or "", tuple(refs)))
+    return out
+
+
+def image_count(paths: tuple[str, ...] | list[str]) -> int:
+    """How many [图N] tokens these reference files take (videos and audio count apart)."""
+    return sum(1 for p in paths if Path(p).suffix.lower() in IMAGE_EXTS)
+
+
+def lock_block(people: list[tuple[str, str, tuple[str, ...]]],
+               offset: int = 0) -> tuple[list[str], list[str]]:
+    """Reference paths + prompt lines locking every person. `offset` = image references
+    already in the request before these faces ([图1] taken by a chained frame -> offset 1)."""
+    paths: list[str] = []
+    lines: list[str] = []
+    for name, look, refs in people:
+        if refs:
+            tokens = "".join(f"[图{offset + len(paths) + k + 1}]" for k in range(len(refs)))
+            paths.extend(refs)
+            lines.append(lock_line(name, tokens, look))
+        else:
+            lines.append(f"NHÂN VẬT {name}:" + (f" Ngoại hình và trang phục cố định: {look}." if look else "")
+                         + " Giữ đúng như vậy ở mọi cảnh.")
+    if len(people) > 1:
+        sides = ", ".join(f"{n} {s}" for (n, *_), s in zip(people, ("bên trái", "bên phải", "ở giữa")))
+        lines.append(f"VỊ TRÍ CỐ ĐỊNH: {sides} khung hình khi cùng xuất hiện; không đổi chỗ, không trộn hay "
+                     "hoán đổi gương mặt giữa các nhân vật.")
+    if people:
+        lines.append("Mỗi nhân vật chỉ xuất hiện một lần, không nhân bản; gương mặt luôn lấy theo ảnh KHOÁ NHÂN "
+                     "VẬT, giữ nguyên từ đầu đến cuối video, kể cả khi quay đầu hay ra xa.")
+    return paths, lines
 
 
 def voice_ref(lib: Library, char: dict) -> str | None:

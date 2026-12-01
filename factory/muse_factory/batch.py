@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 from .config import Settings
 from .errors import FactoryError
@@ -175,12 +176,20 @@ def _int(value: object, low: int, high: int, default: int) -> int:
         return default
 
 
-def build_specs(s: Settings, rows: list, *, join: bool = False, chain: bool = False) -> list[JobSpec]:
+# (row prompt, image offset, free reference slots) -> (face paths, lock lines, character ids)
+CastLock = Callable[[str, int, int], tuple[list[str], list[str], list[str]]]
+
+
+def build_specs(s: Settings, rows: list, *, join: bool = False, chain: bool = False,
+                lock: CastLock | None = None, cast_out: dict[str, list[str]] | None = None) -> list[JobSpec]:
     """Rows from the batch editor -> JobSpecs.
 
     row = {prompt, media: [ids], aspect, duration (1-10), count (1-4)}
     join: every version's rows are glued in order into one video (group ban-N).
     chain (needs join): each row starts from the last frame of the previous row.
+    lock: library characters for a row (Studio: names in the prompt, else the batch cast); their
+    face photos go after the row's own media and a KHOÁ NHÂN VẬT paragraph after the prompt.
+    cast_out receives job_id -> character ids (for the face likeness check).
     """
     if not isinstance(rows, list) or not rows:
         raise FactoryError("Chưa có dòng nào")
@@ -221,11 +230,19 @@ def build_specs(s: Settings, rows: list, *, join: bool = False, chain: bool = Fa
             job_id = f"d{n:03d}" + (f"-b{v}" if count > 1 else "")
             linked = chain and v in prev
             text = to_muse_tokens(prompt, image_shift=1 if linked else 0)
+            faces: list[str] = []
+            if lock is not None:
+                own = sum(1 for i in ids if index[i].get("kind") == "image")
+                faces, lines, cids = lock(prompt, own + (1 if linked else 0), limit - len(ids))
+                if lines:
+                    text += "\n\n" + "\n".join(lines)
+                if cast_out is not None and cids:
+                    cast_out[job_id] = cids
             if linked:
                 text = ("⟦[图1] là khung hình cuối của cảnh trước: bắt đầu từ đúng khung đó, "
                         "liền mạch bối cảnh, ánh sáng và nhân vật.⟧ " + text)
             specs.append(JobSpec(
-                job_id=job_id, prompt=text, aspect=aspect, duration=duration, images=paths,
+                job_id=job_id, prompt=text, aspect=aspect, duration=duration, images=paths + tuple(faces),
                 group=f"ban-{v}" if join else "", order=n,
                 extra="" if count == 1 else f"Phiên bản {v}",
                 after=prev[v] if linked else "", chain=linked))

@@ -137,5 +137,56 @@ class CharacterTest(unittest.TestCase):
             ch.voice_from_clip(self.lib, self.char["id"], silent, "x")
 
 
+class CastLockTest(unittest.TestCase):
+    """The character menu must work in every view: names in a prompt, shared face budget, tokens."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+        self.lan = ch.new_character(self.lib, "Lan", "áo dài trắng", [(b"a", ".jpg"), (b"b", ".jpg")])
+        self.lan_anh = ch.new_character(self.lib, "Lan Anh", "", [(b"c", ".jpg")])
+        self.minh = ch.new_character(self.lib, "Minh", "", [(b"d", ".jpg")])
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_find_cast_whole_words_longest_name_first(self) -> None:
+        chars = self.lib.characters()
+        names = lambda text: [c["name"] for c in ch.find_cast(text, chars)]  # noqa: E731
+        self.assertEqual(names("@minh rủ Lan đi chợ"), ["Minh", "Lan"])       # order of mention, any case
+        self.assertEqual(names("Lan Anh cười"), ["Lan Anh"])                  # not also "Lan"
+        self.assertEqual(names("Lan Anh gặp Lan"), ["Lan Anh", "Lan"])
+        self.assertEqual(names("Lanh lảnh, Minhh"), [])                       # whole words only
+
+    def test_face_crop_leads_close_shots_full_photo_leads_wide(self) -> None:
+        folder = self.lib.char_dir(self.lan["id"])
+        (folder / ch.crop_name("photo1.jpg")).write_bytes(b"crop")
+        lan = self.lib.update_character(self.lan["id"], faces={"photo1.jpg": "mat-photo1.jpg"})
+        self.assertEqual([Path(p).name for p in ch.face_refs(self.lib, lan, 3)],
+                         ["mat-photo1.jpg", "photo1.jpg", "photo2.jpg"])
+        self.assertEqual([Path(p).name for p in ch.face_refs(self.lib, lan, 2, size="toàn cảnh")],
+                         ["photo1.jpg", "mat-photo1.jpg"])
+        out = ch.delete_image(self.lib, self.lan["id"], "photo1.jpg")         # its crop goes with it
+        self.assertEqual(out["faces"], {})
+        self.assertFalse((folder / "mat-photo1.jpg").exists())
+
+    def test_lock_block_shares_budget_numbers_tokens_and_fixes_sides(self) -> None:
+        people = ch.cast_people(self.lib, [self.lan, self.minh], budget=3)
+        self.assertEqual([(n, len(r)) for n, _l, r in people], [("Lan", 1), ("Minh", 1)])
+        paths, lines = ch.lock_block(people, offset=2)          # two user images come first
+        self.assertEqual(len(paths), 2)
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图3],", lines[0])
+        self.assertIn("trang phục cố định: áo dài trắng", lines[0])
+        self.assertIn("KHOÁ NHÂN VẬT Minh: giống hệt chủ thể trong [图4],", lines[1])
+        self.assertIn("Lan bên trái, Minh bên phải", lines[2])
+        squeezed = ch.cast_people(self.lib, [self.lan, self.minh], budget=1)  # no room left for Minh
+        paths, lines = ch.lock_block(squeezed)
+        self.assertEqual(len(paths), 1)
+        self.assertTrue(lines[1].startswith("NHÂN VẬT Minh:"))               # text lock only
+        self.assertEqual(ch.lock_block([]), ([], []))
+        self.assertEqual(ch.image_count(("a.PNG", "b.mp4", "c.webp", "d.mp3")), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

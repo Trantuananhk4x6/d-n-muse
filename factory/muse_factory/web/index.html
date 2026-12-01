@@ -75,6 +75,11 @@
 
           <div class="refs" id="refs" hidden></div>
 
+          <div class="cast-row">
+            <span class="cast-label">Giữ mặt nhân vật</span>
+            <div class="cast-pick" id="quick-cast" aria-label="Nhân vật giữ mặt"></div>
+          </div>
+
           <div class="controls">
             <div class="frames" role="radiogroup" aria-label="Khung hình">
               <button type="button" class="frame" role="radio" data-aspect="9:16" aria-checked="true">
@@ -196,6 +201,14 @@
             <button class="btn ghost sm" type="button" id="tray-clear">Bỏ chọn</button>
             <button class="btn ghost sm" type="button" id="tray-delete">Xoá khỏi kho</button>
           </div>
+        </section>
+
+        <section class="panel" aria-labelledby="h-batch-cast">
+          <header class="panel-head">
+            <h2 id="h-batch-cast" class="subtitle">Nhân vật giữ mặt</h2>
+            <span class="panel-meta">Dòng nào gọi tên nhân vật thì dùng đúng người đó; dòng không gọi tên dùng nhân vật chọn ở đây</span>
+          </header>
+          <div class="cast-pick" id="batch-cast" aria-label="Nhân vật giữ mặt"></div>
         </section>
 
         <section class="panel" aria-labelledby="h-rows">

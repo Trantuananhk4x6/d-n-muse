@@ -77,6 +77,24 @@ class BatchTest(unittest.TestCase):
         joined = batch.build_specs(self.s, rows, join=True)
         self.assertEqual({s.group for s in joined}, {"ban-1", "ban-2"})
 
+    def test_rows_get_character_faces_after_their_own_media(self) -> None:
+        img = self.add("a.png", PNG)["id"]
+        rows = [{"prompt": "Lan cầm [Ảnh 1]", "media": [img]}, {"prompt": "Bầu trời", "media": []}]
+        seen = []
+
+        def lock(prompt: str, offset: int, budget: int):
+            seen.append((prompt, offset, budget))
+            if "Lan" not in prompt:
+                return [], [], []
+            return ["lan.jpg"], [f"KHOÁ NHÂN VẬT Lan: [图{offset + 1}]"], ["c1"]
+        cast: dict = {}
+        specs = batch.build_specs(self.s, rows, join=True, chain=True, lock=lock, cast_out=cast)
+        self.assertEqual(seen, [("Lan cầm [Ảnh 1]", 1, 9), ("Bầu trời", 1, 9)])  # row 2: [图1] = frame
+        self.assertEqual(specs[0].images[-1], "lan.jpg")
+        self.assertTrue(specs[0].prompt.endswith("\n\nKHOÁ NHÂN VẬT Lan: [图2]"))
+        self.assertEqual(specs[1].images, ())
+        self.assertEqual(cast, {"d001": ["c1"]})
+
     def test_all_row_errors_are_reported_together(self) -> None:
         img = self.add("a.png", PNG)["id"]
         rows = [{"prompt": "", "media": []}, {"prompt": "x", "media": ["nope"]},

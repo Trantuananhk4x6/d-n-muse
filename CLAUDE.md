@@ -19,7 +19,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `Runner` thread per batch sharing `Slots`; `mf studio --lan` (studio-lan.bat) binds 0.0.0.0: wifi guests
   need `/?key=<output/lan-key.txt>` once (cookie `studio_key`), loopback keeps the Host check; front end in `web/` (vanilla JS, Vietnamese copy, Be Vietnam Pro)
 - `library.py` JSON store for characters/films (output/characters, output/films), `new_id`
-- `characters.py` faces -> 4 angles via Muse images (`make_angles`, `face_refs(size=)` real photo first), voice lock (`set_voice`, `voice_from_clip`, `voice_ref`)
+- `characters.py` faces -> 4 angles via Muse images (`make_angles`, `face_refs(size=)` real photo first, its faceqc
+  crop `faces[photo]`=`mat-*.jpg` before it on close shots), voice lock (`set_voice`, `voice_from_clip`, `voice_ref`);
+  character lock for every view: `find_cast` (names / @names in a prompt), `cast_people` (shared ref budget),
+  `lock_block`/`lock_line` (KHOÁ NHÂN VẬT text + [图N] offset). Used by films, `long_specs(people=)` (faces on
+  EVERY part), Tạo video (`Studio._cast`, body `cast`), Hàng loạt (`build_specs(lock=)`), Kho mẫu remake
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
@@ -33,7 +37,9 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `product_lines` (product photo lock); film kind "ad", post `cta_card` -> `media.finish_video(cta=...)`
 - `qc.py` clip QC + `likeness.py` face score (`Studio._verify` = `qc.check` then `likeness.check_clip`): black/frozen/too-short
   or face median < `REJECT_BELOW` (once per job, `<job>.face.json`) -> ValueError -> re-render; scores come from the
-  `faceqc` container (backend/faceqc, OpenCV YuNet+SFace on CPU, 127.0.0.1:18630); skipped when it is down
+  `faceqc` container (backend/faceqc, OpenCV YuNet+SFace on CPU, 127.0.0.1:18630); skipped when it is down.
+  Non-film batches name their expected people in `<batch>/cast.json` (`likeness.save_cast`); `/crop` makes the
+  face crops (`likeness.crop_faces`, Studio chore `crop-<cid>` on add/photos/startup)
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

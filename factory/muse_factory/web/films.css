@@ -493,3 +493,9 @@ ul.estimate.warn li:not(.warn-line) { color: var(--navy-ink); }
 @media (max-width: 820px) {
   .ad-brief { flex-direction: column; }
 }
+
+/* character picker in Tạo video / Hàng loạt: chips light up by themselves when named in the prompt */
+.cast-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 10px 0 4px; }
+.cast-label { font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.cast-option.auto { border-style: dashed; }
+#batch-cast { padding: 4px 0 2px; }

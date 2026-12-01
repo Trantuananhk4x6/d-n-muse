@@ -85,8 +85,43 @@ class CheckClipTest(unittest.TestCase):
         other = self.clip.parent.parent.parent / "nhanh" / "clips" / "abc.mp4"
         other.parent.mkdir(parents=True)
         shutil.copyfile(self.clip, other)
-        self.assertIsNone(likeness.check_clip(self.lib, qc, other))      # not a film clip
+        self.assertIsNone(likeness.check_clip(self.lib, qc, other))      # no cast.json: nobody expected
         self.assertEqual(qc.calls, [])
+
+    def test_quick_and_batch_clips_are_checked_from_cast_json(self) -> None:
+        lan = next(c for c in self.lib.characters() if c["name"] == "Lan")
+        folder = self.clip.parent.parent.parent / "lo-1"
+        clip = folder / "clips" / "d001.mp4"
+        clip.parent.mkdir(parents=True)
+        shutil.copyfile(self.clip, clip)
+        likeness.save_cast(folder, {"d001": [lan["id"]], "d002": []})
+        likeness.save_cast(folder, {"d003": [lan["id"]]})                # merges, keeps d001
+        self.assertEqual(set(json.loads((folder / "cast.json").read_text(encoding="utf-8"))), {"d001", "d003"})
+        qc = FakeQC([0.1] * 6)
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, qc, clip)
+        self.assertEqual(qc.calls[0][0], ["Lan"])
+
+
+class CropTest(unittest.TestCase):
+    def test_crops_made_once_and_skipped_when_down_or_faceless(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+            lan = new_character(lib, "Lan", "", [(b"face", ".jpg"), (b"cat", ".png")])
+
+            class QC(FakeQC):
+                def crop(self, photo: Path) -> bytes | None:
+                    self.calls.append(photo.name)
+                    return b"CROP" if photo.read_bytes() == b"face" else None
+            down = QC([], up=False)
+            self.assertNotIn("faces", likeness.crop_faces(lib, down, lan["id"]))
+            qc = QC([])
+            out = likeness.crop_faces(lib, qc, lan["id"])
+            self.assertEqual(out["faces"], {"photo1.jpg": "mat-photo1.jpg", "photo2.png": ""})
+            self.assertEqual((lib.char_dir(lan["id"]) / "mat-photo1.jpg").read_bytes(), b"CROP")
+            likeness.crop_faces(lib, qc, lan["id"])
+            self.assertEqual(qc.calls, ["photo1.jpg", "photo2.png"])           # each photo checked once
 
 
 if __name__ == "__main__":
