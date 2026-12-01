@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/static/batch.css">
   <link rel="stylesheet" href="/static/campaign.css">
   <link rel="stylesheet" href="/static/remix.css">
+  <link rel="stylesheet" href="/static/music.css">
 </head>
 <body>
   <div class="app">
@@ -43,6 +44,10 @@
         <a href="#loat" data-view="loat">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="11" width="16" height="5" rx="1.5"/><path d="M4 20h16"/></svg>
           <span>Hàng loạt</span>
+        </a>
+        <a href="#nhac" data-view="nhac">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+          <span>Nhạc &amp; Giọng</span>
         </a>
         <a href="#quang-cao" data-view="quang-cao">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4a1 1 0 0 0 1 1h2l5 4V5L7 9H5a1 1 0 0 0-1 1z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/></svg>
@@ -215,6 +220,14 @@
           </div>
         </section>
 
+        <section class="panel" aria-labelledby="h-batch-cast">
+          <header class="panel-head">
+            <h2 id="h-batch-cast" class="subtitle">Nhân vật giữ mặt</h2>
+            <span class="panel-meta">Dòng nào gọi tên nhân vật thì dùng đúng người đó; dòng không gọi tên dùng nhân vật chọn ở đây</span>
+          </header>
+          <div class="cast-pick" id="batch-cast" aria-label="Nhân vật giữ mặt"></div>
+        </section>
+
         <section class="panel" aria-labelledby="h-rows">
           <header class="panel-head">
             <h2 id="h-rows" class="subtitle">Danh sách video</h2>
@@ -284,6 +297,15 @@
       </dialog>
 
       <!-- Quảng cáo: ảnh + video quảng cáo theo mục đích, tham chiếu có mã NV/SP/BC -->
+      <!-- Nhạc & Giọng -->
+      <section class="view" id="view-nhac" aria-labelledby="h-nhac" hidden>
+        <div class="head-row">
+          <h1 id="h-nhac" class="title">Nhạc &amp; Giọng</h1>
+        </div>
+        <p class="lede">AI soạn nhạc nền riêng cho bạn, dựng video cắt đúng từng phách nhạc, hoặc cho nhân vật nói bằng chính giọng của bạn. Nhân vật trong thư viện luôn giữ đúng mặt, có thể chỉ thay mặt hoặc thay cả người.</p>
+        <div id="music-root"></div>
+      </section>
+
       <section class="view" id="view-quang-cao" aria-labelledby="h-qc" hidden>
         <div class="head-row">
           <div>

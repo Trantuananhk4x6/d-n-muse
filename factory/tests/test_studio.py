@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -140,6 +141,97 @@ class StudioHttpTest(unittest.TestCase):
         self.assertTrue(headers["Content-Range"].startswith("bytes 0-3/"))
         lib = json.loads(self.call("/api/library")[1])["items"]
         self.assertEqual(len(lib), 1)
+
+    def test_quick_and_batch_recognise_library_characters(self) -> None:
+        from muse_factory.characters import new_character
+        lan = new_character(self.studio.lib, "Lan", "áo dài trắng", [(base64.b64decode("iVBORw0KGgo="), ".png")])
+        code, body, _ = self.call("/api/quick", {"prompt": "Lan uống cà phê", "images": [PNG]})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["cast"], ["Lan"])            # named in the prompt: recognised
+        deadline = time.time() + 10
+        while time.time() < deadline and not self.fake.created:
+            time.sleep(0.05)
+        sent = self.fake.created[0]
+        self.assertEqual(len(sent["images"]), 2)                       # user image, then Lan's face
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图2],", sent["prompt"])
+        cast = json.loads((self.settings.output_dir / "nhanh" / "cast.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(cast.values()), [[lan["id"]]])           # face QC knows whom to expect
+
+        rows = [{"prompt": "Cô gái đi dạo"}, {"prompt": "Bầu trời"}]
+        with mock.patch.object(studio_mod, "JOBS_DIR", Path(self.tmp.name) / "jobs"):
+            code, body, _ = self.call("/api/batches/build", {"name": "lo-nv", "rows": rows, "start": False,
+                                                             "cast": [lan["id"], "khong-co"]})
+        self.assertEqual(code, 200, body)
+        cast = json.loads((self.settings.output_dir / "lo-nv" / "cast.json").read_text(encoding="utf-8"))
+        self.assertEqual(cast, {"d001": [lan["id"]], "d002": [lan["id"]]})   # picked cast on every row
+
+    def test_redo_one_clip_shows_face_score_and_starts_face_check_over(self) -> None:
+        code, body, _ = self.call("/api/quick", {"prompt": "ly cà phê"})
+        self.assertEqual(code, 200, body)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            data = json.loads(self.call("/api/batches/nhanh")[1])
+            if data["counts"]["done"] == 1:
+                break
+            time.sleep(0.05)
+        job = data["jobs"][0]
+        self.assertIsNone(job["face"])
+        clip = self.settings.output_dir / "nhanh" / "clips" / f"{job['id']}.mp4"
+        clip.with_suffix(".face.json").write_text('{"median": 0.123, "rejected": 1}', encoding="utf-8")
+        self.assertEqual(json.loads(self.call("/api/batches/nhanh")[1])["jobs"][0]["face"], 0.123)
+        for run in self.studio.runs.values():
+            run.thread.join(5)
+        code, body, _ = self.call("/api/batches/nhanh/redo", {"job": job["id"]})
+        self.assertEqual(code, 200, body)
+        self.assertFalse(clip.with_suffix(".face.json").exists())          # fresh face check
+        deadline = time.time() + 10
+        while time.time() < deadline and len(self.fake.created) < 2:
+            time.sleep(0.05)
+        self.assertEqual(len(self.fake.created), 2)                        # rendered again
+        self.assertEqual(self.call("/api/batches/nhanh/redo", {"job": "khong-co"})[0], 404)
+        self.assertEqual(self.call("/api/batches/phim-x/redo", {"job": "a"})[0], 400)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_song_then_music_video_renders_and_is_cut_on_the_beat(self) -> None:
+        from muse_factory import beatvideo
+        from muse_factory.characters import new_character
+        lan = new_character(self.studio.lib, "Lan", "", [(base64.b64decode("iVBORw0KGgo="), ".png")])
+        code, body, _ = self.call("/api/music/compose", {"brief": "nhạc pop tươi sáng", "style": "pop", "seconds": 20})
+        self.assertEqual(code, 200, body)
+        tid = json.loads(body)["id"]
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            track = next(t for t in json.loads(self.call("/api/music")[1])["tracks"] if t["id"] == tid)
+            if track["status"] != "working":
+                break
+            time.sleep(0.2)
+        self.assertEqual(track["status"], "ready", track)
+        self.assertTrue(track["url"].endswith("nhac.m4a"))
+        code, body, _ = self.call("/api/beatvideos/preview", {"track": tid, "pace": "nhanh"})
+        shots = json.loads(body)["shots"]
+        self.assertGreater(shots, 2)
+        made = []
+        with mock.patch.object(beatvideo, "assemble", lambda clips, spans, sound, dest, aspect, **kw: made.append(
+                (len(clips), spans[0][0], sound.name, kw))):
+            code, body, _ = self.call("/api/beatvideos", {"kind": "mv", "track": tid, "pace": "nhanh",
+                                                          "brief": "Lan thay mặt cô gái nhảy trên phố", "cast": []})
+            self.assertEqual(code, 200, body)
+            batch = json.loads(body)["batch"]
+            deadline = time.time() + 30
+            while time.time() < deadline and not made:
+                time.sleep(0.1)
+        self.assertEqual(made[0][:3], (shots, 0.0, "nhac.m4a"))
+        self.assertTrue(made[0][3]["skip_head"])
+        sent = self.fake.created[0]
+        self.assertTrue(sent["images"][0].startswith("data:audio/"))          # the song slice for the rhythm
+        self.assertIn("NHỊP NHẠC: [音频1]", sent["prompt"])
+        self.assertIn("CHỈ lấy khuôn mặt", sent["prompt"])                      # "thay mặt" -> face swap only
+        cast = json.loads((self.settings.output_dir / batch / "cast.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(map(tuple, cast.values())), {(lan["id"],)})
+        project = json.loads(self.call("/api/music")[1])["projects"][0]
+        self.assertEqual((project["status"], project["label"]), ("done", "Video theo nhạc"))
+        self.assertEqual(self.call(f"/api/beatvideos/{batch}/delete", {})[0], 200)
+        self.assertFalse((self.settings.output_dir / batch).exists())
 
     def test_upload_batch_reports_csv_errors(self) -> None:
         with mock.patch.object(studio_mod, "JOBS_DIR", Path(self.tmp.name) / "jobs"):

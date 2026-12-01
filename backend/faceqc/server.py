@@ -8,6 +8,9 @@ POST /detect {"images": [b64 jpg, ...], "min_face": 40}
      "sharp": 140.2, "frontal": 0.91, "feat": [128 floats]}, ...]}, ...]}
 POST /crop {"image": b64, "rects": [[x, y, w, h, out_w, out_h], ...]}
 -> {"crops": [b64 jpg, ...]}   # same orientation as /detect boxes (EXIF applied), edges extended outside the image
+POST /crop {"image": b64} (no rects) -> {"face": b64 jpg | null, "size": 212}
+    tight square portrait around the largest face (forehead to chin plus hair), used as the
+    identity reference: one reference = one job, the face only, no clothes or background noise.
 GET /health -> {"ok": true}
 
 Scores are SFace cosine similarities (same person usually >= 0.36). Decisions stay in the factory.
@@ -28,6 +31,8 @@ DETECT = os.path.join(MODELS, "face_detection_yunet_2023mar.onnx")
 RECOG = os.path.join(MODELS, "face_recognition_sface_2021dec.onnx")
 MAX_BODY = 64 * 1024 * 1024
 DETECT_SIDE = 640         # YuNet finds faces of ~40-450 px; bigger portraits are scanned at this size
+CROP_SCALE = 1.9    # crop side = largest face side x this
+CROP_PX = 768       # longest side of a crop
 
 
 def _image(b64: str) -> np.ndarray | None:
@@ -87,6 +92,27 @@ class Scorer:
                         "frontal": round(1.0 - abs(dr - dl) / max(dr + dl, 1e-6), 3),
                         "feat": [round(float(v), 5) for v in self.recognizer.feature(aligned).flatten()]})
         return out
+
+    def portrait(self, body: dict) -> dict:
+        """Square crop around the largest face (hair, ears and chin in), longest side CROP_PX."""
+        img = _image(body.get("image") or "")
+        if img is None:
+            return {"face": None, "size": 0}
+        h, w = img.shape[:2]
+        _src, found, scale, off = self.detect(img, 60)
+        if not found:
+            return {"face": None, "size": 0}
+        _size, f = max(found, key=lambda t: float(t[1][2]) * float(t[1][3]))
+        x, y, fw, fh = ((float(f[0]) - off) / scale, (float(f[1]) - off) / scale, float(f[2]) / scale, float(f[3]) / scale)
+        side = min(max(fw, fh) * CROP_SCALE, w, h)          # hair, ears and chin inside the frame
+        cx, cy = x + fw / 2, y + fh * 0.42                      # a little headroom above the eyes
+        left = int(min(max(cx - side / 2, 0), w - side))
+        top = int(min(max(cy - side / 2, 0), h - side))
+        out = img[top:top + int(side), left:left + int(side)]
+        if out.shape[0] > CROP_PX:
+            out = cv2.resize(out, (CROP_PX, CROP_PX), interpolation=cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        return {"face": base64.b64encode(jpg.tobytes()).decode() if ok else None, "size": int(min(fw, fh))}
 
     def score(self, body: dict) -> dict:
         min_face = int(body.get("min_face") or 80)
@@ -166,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(length))
             if self.path == "/crop":
-                self._send(200, {"crops": crops(body)})
+                self._send(200, {"crops": crops(body)} if "rects" in body else scorer().portrait(body))
             elif self.path == "/detect":
                 min_face = int(body.get("min_face") or 40)
                 out = []

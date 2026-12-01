@@ -1,6 +1,6 @@
 // Batch builder ("Hàng loạt"): media tray (images, source videos, audio) + one row per video.
 // The draft lives in localStorage so a refresh never loses work.
-import { $, h, api, toast, slug, readImage } from "./core.js";
+import { $, h, api, toast, slug, readImage, castPicker } from "./core.js";
 
 const KEY = "muse-batch-draft";
 const MAX_REFS = 10;
@@ -26,8 +26,9 @@ const ai = { writer: "Muse", lanes: 1, busy: 0, undo: null };   // Claude writes
 function load() {
   try {
     const d = JSON.parse(localStorage.getItem(KEY) || "{}");
-    return { rows: Array.isArray(d.rows) ? d.rows : [], join: !!d.join, chain: !!d.chain, name: d.name || "" };
-  } catch { return { rows: [], join: false, chain: false, name: "" }; }
+    return { rows: Array.isArray(d.rows) ? d.rows : [], join: !!d.join, chain: !!d.chain, name: d.name || "",
+             cast: Array.isArray(d.cast) ? d.cast : [] };
+  } catch { return { rows: [], join: false, chain: false, name: "", cast: [] }; }
 }
 const save = () => localStorage.setItem(KEY, JSON.stringify(draft));
 const newRow = (over = {}) => ({ key: crypto.randomUUID(), prompt: "", media: [], aspect: "9:16", duration: 10, count: 1, ...over });
@@ -183,7 +184,8 @@ async function inOrder(jobs, lanes, onResult) {
 
 function shape() {
   const last = draft.rows.at(-1);
-  return { aspect: last?.aspect || "9:16", duration: last?.duration || 10, brief: $("#ai-brief").value.trim() };
+  return { aspect: last?.aspect || "9:16", duration: last?.duration || 10, brief: $("#ai-brief").value.trim(),
+           cast: draft.cast || [] };
 }
 
 async function importDoc(file) {
@@ -206,9 +208,9 @@ async function importDoc(file) {
   const at = draft.rows.length;                    // this document's rows stay together, in document order
   let made = 0, done = 0;
   const warnings = [];
-  const { aspect, duration, brief } = shape();
+  const { aspect, duration, brief, cast } = shape();
   status(`${ai.writer} đang viết prompt cho ${doc.units.length} mục trong ${file.name}…`);
-  await inOrder(chunks.map((units) => () => api("/api/batches/ideas", { units, brief, aspect, duration })), ai.lanes,
+  await inOrder(chunks.map((units) => () => api("/api/batches/ideas", { units, brief, aspect, duration, cast })), ai.lanes,
     (r, i) => {
       done++;
       const rows = r.ok ? r.ok.rows : chunks[i].map((u) => ({ prompt: u.text, media: u.media, aspect, duration, count: 1 }));
@@ -238,11 +240,11 @@ async function polishRows() {
   const size = 10;
   const chunks = [];
   for (let i = 0; i < rows.length; i += size) chunks.push(rows.slice(i, i + size));
-  const { aspect, duration, brief } = shape();
+  const { aspect, duration, brief, cast } = shape();
   let done = 0, changed = 0, failed = 0;
   status(`${ai.writer} đang viết lại ${rows.length} prompt…`);
   await inOrder(chunks.map((part) => () => api("/api/batches/polish",
-    { rows: part.map(({ prompt, media: m }) => ({ prompt, media: m })), brief, aspect, duration })), ai.lanes,
+    { rows: part.map(({ prompt, media: m }) => ({ prompt, media: m })), brief, aspect, duration, cast })), ai.lanes,
     (r, i) => {
       done++;
       if (r.error) failed += chunks[i].length;
@@ -276,7 +278,7 @@ function rowCard(row, i) {
   const prompt = h("textarea", { class: "row-prompt", rows: 2, maxlength: 4000,
     placeholder: "Mô tả video. Bấm vào tư liệu bên trái để chèn [Ảnh 1], [Video 1]…",
     "aria-label": `Mô tả video ${i + 1}`, text: row.prompt,
-    oninput: (e) => { row.prompt = e.target.value; save(); renderSummary(); } });
+    oninput: (e) => { row.prompt = e.target.value; save(); renderSummary(); batchPicker.render(); } });
   const chips = row.media.map((id) => {
     const m = byId.get(id);
     if (!m) return h("span", { class: "chip-media missing", title: "Tư liệu đã bị xoá" }, "?");
@@ -436,7 +438,7 @@ async function run() {
   const btn = $("#run-batch");
   btn.disabled = true;
   try {
-    const res = await api("/api/batches/build", { name, join: draft.join, chain: draft.chain,
+    const res = await api("/api/batches/build", { name, join: draft.join, chain: draft.chain, cast: draft.cast,
       rows: draft.rows.map(({ prompt, media: m, aspect, duration, count }) => ({ prompt, media: m, aspect, duration, count })) });
     toast(res.new || res.changed ? `Lô ${res.name}: dựng ${res.new + res.changed} video, giữ ${res.kept} video đã xong`
       : `Lô ${res.name}: không có gì thay đổi`);
@@ -450,11 +452,20 @@ async function run() {
 export function loadDraft(name, saved) {
   draft.rows = (saved.rows || []).map((r) => newRow(r));
   draft.join = !!saved.join; draft.chain = !!saved.chain; draft.name = name;
+  draft.cast = Array.isArray(saved.cast) ? saved.cast : [];
+  batchCast.clear(); draft.cast.forEach((id) => batchCast.add(id)); batchPicker.render();
   $("#batch-name").value = name;
   save(); renderRows();
   $("#rows").scrollIntoView({ behavior: "smooth", block: "start" });
   toast(`Đã mở lại lô ${name}. Sửa rồi bấm Chạy lô: chỉ dòng đã sửa được dựng lại.`);
 }
+
+// characters for rows that name nobody (rows naming a character use just that one)
+const batchCast = new Set(draft.cast);
+const batchPicker = castPicker($("#batch-cast"), batchCast, {
+  text: () => draft.rows.map((r) => r.prompt).join(" | "),
+  onChange: () => { draft.cast = [...batchCast]; save(); } });
+export function reloadBatchCast() { return batchPicker.reload(); }
 
 export function initBatch(openBatch) {
   onOpenBatch = openBatch;

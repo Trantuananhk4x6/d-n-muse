@@ -169,12 +169,15 @@ function characterCard(c) {
       c.kind && c.kind !== "nguoi" ? h("span", { class: `char-kind-badge k-${c.kind}`, text: KIND_LABEL[c.kind] }) : null),
     h("div", { class: "char-body" },
       h("ul", { class: "char-strip", "aria-label": "Ảnh tham chiếu" }, images.map((img) =>
-        h("li", { class: img.angle ? "angle" : img.crop ? "crop" : "" },
+        h("li", { class: (img.angle ? "angle" : img.crop ? "crop" : "") + (img.drift ? " drift" : ""),
+                  title: img.drift ? "Góc này vẽ lệch mặt so với ảnh gốc nên không được dùng để giữ mặt" : null },
           h("img", { src: img.url, alt: img.label, loading: "lazy" }),
-          h("span", { text: img.label }),
+          h("span", { text: img.drift ? `${img.label} · lệch` : img.label }),
           likeness(img.score) ? h("em", { class: `match ${likeness(img.score)[1]}`,
             title: `${likeness(img.score)[0]} (điểm ${img.score})`, "aria-label": likeness(img.score)[0],
             text: likeness(img.score)[2] }) : null,
+          img.drift && !c.busy ? h("button", { type: "button", class: "strip-redo", "aria-label": `Vẽ lại góc ${img.label}`,
+            onclick: () => charPost(c, "angles", { views: [img.view] }, `Muse đang vẽ lại góc ${img.label}`) }, "↻") : null,
           images.length > 1 ? h("button", { type: "button", class: "strip-x", "aria-label": `Xoá ảnh ${img.label}`,
             onclick: () => confirm("Xoá ảnh này?") && charPost(c, "image-delete", { name: img.name }, "Đã xoá ảnh") }, "×") : null))),
       h("div", { class: "char-state" + (c.sheet_status === "failed" ? " bad" : c.angles_stale && !c.busy ? " warn"

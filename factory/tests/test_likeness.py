@@ -190,8 +190,47 @@ class CheckClipTest(unittest.TestCase):
         other = self.clip.parent.parent.parent / "nhanh" / "clips" / "abc.mp4"
         other.parent.mkdir(parents=True)
         shutil.copyfile(self.clip, other)
-        self.assertIsNone(likeness.check_clip(self.lib, qc, other))      # not a film clip
+        self.assertIsNone(likeness.check_clip(self.lib, qc, other))      # no cast.json: nobody expected
         self.assertEqual(qc.calls, [])
+
+    def test_quick_and_batch_clips_are_checked_from_cast_json(self) -> None:
+        lan = next(c for c in self.lib.characters() if c["name"] == "Lan")
+        folder = self.clip.parent.parent.parent / "lo-1"
+        clip = folder / "clips" / "d001.mp4"
+        clip.parent.mkdir(parents=True)
+        shutil.copyfile(self.clip, clip)
+        likeness.save_cast(folder, {"d001": [lan["id"]], "d002": []})
+        likeness.save_cast(folder, {"d003": [lan["id"]]})                # merges, keeps d001
+        self.assertEqual(set(json.loads((folder / "cast.json").read_text(encoding="utf-8"))), {"d001", "d003"})
+        qc = FakeQC([0.1] * 6)
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, qc, clip)
+        self.assertEqual(qc.calls[0][0], ["Lan"])
+
+    def test_worse_re_render_is_swapped_for_the_earlier_take(self) -> None:
+        first = self.clip.read_bytes()
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, FakeQC([0.15] * 6), self.clip)   # clear miss: re-render
+        self.assertTrue(likeness.best_path(self.clip).is_file())          # kept while re-rendering
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",     # the worse re-render
+                        "color=c=red:size=320x240:rate=24:duration=2", "-pix_fmt", "yuv420p", str(self.clip)],
+                       check=True, capture_output=True)
+        out = likeness.check_clip(self.lib, FakeQC([0.05] * 6), self.clip)
+        self.assertTrue(out["restored"])
+        self.assertEqual((out["median"], self.clip.read_bytes()), (0.15, first))
+        self.assertFalse(likeness.best_path(self.clip).exists())
+        self.assertEqual(likeness.clip_score(self.clip), 0.15)
+
+    def test_better_re_render_is_kept_and_reset_starts_over(self) -> None:
+        with self.assertRaises(ValueError):
+            likeness.check_clip(self.lib, FakeQC([0.1] * 6), self.clip)
+        out = likeness.check_clip(self.lib, FakeQC([0.4] * 6), self.clip)
+        self.assertNotIn("restored", out)
+        self.assertFalse(likeness.best_path(self.clip).exists())
+        likeness.reset_clip(self.clip)
+        self.assertIsNone(likeness.clip_score(self.clip))
+        with self.assertRaises(ValueError):                              # fresh retry budget
+            likeness.check_clip(self.lib, FakeQC([0.1] * 6), self.clip)
 
 
 if __name__ == "__main__":

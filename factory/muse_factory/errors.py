@@ -20,7 +20,7 @@ _RULES: list[tuple[Verdict, re.Pattern[str]]] = [
         r"HTTP 401", re.I)),
     # Muse also says it in words (Vietnamese/English text instead of a video): before REJECTED,
     # or a daily-limit answer is "softened" and retried, burning attempts
-    (Verdict.WAIT_QUOTA, re.compile(r"额度|quota|rate.?limit|HTTP 429|hết lượt|daily limit|"
+    (Verdict.WAIT_QUOTA, re.compile(r"额度|quota|rate.?limit|HTTP 429|hết lượt|giới hạn video|daily limit|"
                                     r"reached (?:your|the|a) (?:daily |video )?limit", re.I)),
     (Verdict.REJECTED, re.compile(
         r"模型未生成媒体|仅返回文本|refus|格式无效|编码无效|不受支持|超过 \d+ ?MiB|"
@@ -45,7 +45,7 @@ _VI: list[tuple[re.Pattern[str], str]] = [
      "Muse phản hồi quá chậm (đang quá tải). Thử lại sau ít phút."),
     (re.compile(r"没有可用(的生成)?账号|没有可用账号"), "Không còn tài khoản Muse dùng được. Vào Tài khoản để kiểm tra."),
     (re.compile(r"会话认证失败|登出|HTTP 401"), "Tài khoản Muse bị đăng xuất. Đăng nhập lại rồi nhập lại tài khoản."),
-    (re.compile(r"额度|quota|hết lượt|daily limit|reached (?:your|the|a) (?:daily |video )?limit", re.I),
+    (re.compile(r"额度|quota|hết lượt|giới hạn video|daily limit|reached (?:your|the|a) (?:daily |video )?limit", re.I),
      "Tài khoản đã hết lượt Muse. Studio sẽ tự chạy tiếp khi có lượt mới."),
     (re.compile(r"模型未生成媒体|仅返回文本"), "Muse từ chối nội dung này. Viết lại mô tả nhẹ nhàng hơn."),
     (re.compile(r"排队时限|等待空闲账号|繁忙"), "Tất cả tài khoản đang bận. Thử lại sau."),

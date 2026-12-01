@@ -34,6 +34,23 @@ export async function api(path, body) {
   return data;
 }
 
+// raw file upload (streamed to disk on the server) with progress
+export function postRaw(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${url}?name=${encodeURIComponent(file.name)}`);
+    xhr.setRequestHeader("X-Studio", "1");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100)); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* non-JSON error page */ }
+      xhr.status === 200 ? resolve(data) : reject(new Error(data.error || `lỗi ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("mất kết nối tới studio"));
+    xhr.send(file);
+  });
+}
+
 export function toast(msg, isErr = false) {
   const t = h("div", { class: "toast" + (isErr ? " err" : ""), text: msg });
   $("#toasts").append(t);
@@ -130,7 +147,26 @@ export function videoTile(item) {
     ? h("span", { class: "badge final", text: "Hoàn chỉnh" })
     : item.seconds ? h("span", { class: "badge", text: `${Math.round(item.seconds)}s` }) : null;
   if (badge) frame.append(badge);
-  return h("div", { class: "tile" }, frame, h("p", { text: item.prompt }));
+  const face = faceBadge(item.face);
+  if (face) frame.append(face);
+  const redo = item.onRedo && item.face != null && item.face < FACE_OK
+    ? h("button", { type: "button", class: "btn sm ghost tile-redo", text: "Dựng lại cho giống mặt hơn",
+        onclick: item.onRedo }) : null;
+  return h("div", { class: "tile" }, frame, h("p", { text: item.prompt }), redo);
+}
+
+// face likeness (faceqc, SFace cosine): Muse clips usually score 0.15-0.45
+export const FACE_GOOD = 0.3, FACE_OK = 0.18;
+export function faceBadge(score) {
+  if (score == null) return null;
+  const [cls, text] = score >= FACE_GOOD ? ["good", "Mặt giống"] : score >= FACE_OK ? ["ok", "Mặt tạm"] : ["bad", "Mặt lệch"];
+  return h("span", { class: `face-badge ${cls}`, title: `Điểm giống mặt ${score.toFixed(2)} (từ 0.30 là giống)`, text });
+}
+
+// one clip of a quick / batch / remake batch rendered again (the face check starts over)
+export async function redoClip(batch, job) {
+  try { await api(`/api/batches/${encodeURIComponent(batch)}/redo`, { job }); toast("Đang dựng lại clip này"); }
+  catch (e) { toast(e.message, true); }
 }
 
 export function workingTile(job) {
@@ -176,3 +212,31 @@ $("#player-close").onclick = () => $("#player").close();
 $("#player").addEventListener("close", () => { const v = $("#player-video"); v.pause(); v.removeAttribute("src"); v.load(); });
 $("#player").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 
+
+// ---------- character picker (Tạo video, Hàng loạt) ----------
+// Library characters as chips. A chip lights up by itself when its name is in the prompt
+// ("Lan", "@Lan"): the server recognises the same names and attaches that face.
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const nameRe = (name) => new RegExp(`(^|[^\\p{L}\\p{N}_])@?${escRe(name)}(?![\\p{L}\\p{N}_])`, "iu");
+export function castPicker(box, picked, { text = () => "", onChange = () => {}, empty = "" } = {}) {
+  let chars = null;
+  const named = (c) => c.name.trim().length >= 2 && nameRe(c.name.trim()).test(text() || "");
+  const render = () => {
+    if (!chars) return;
+    for (const id of [...picked]) if (!chars.some((c) => c.id === id)) picked.delete(id);   // deleted since
+    box.replaceChildren(...(chars.length ? chars.map((c) => {
+      const auto = named(c) && !picked.has(c.id);
+      return h("button", { type: "button", class: "cast-option" + (auto ? " auto" : ""),
+        "aria-pressed": picked.has(c.id) || auto,
+        title: auto ? "Tự nhận vì tên có trong mô tả" : picked.has(c.id) ? "Bấm để bỏ" : "Bấm để giữ mặt nhân vật này",
+        onclick: () => { picked.has(c.id) ? picked.delete(c.id) : picked.add(c.id); render(); onChange(); } },
+        h("span", { class: "face sm" }, h("img", { src: c.photo_urls?.[0] || c.sheet_url, alt: "" })),
+        h("span", { text: c.name + (auto ? " · tự nhận" : "") }));
+    }) : [h("a", { class: "hint", href: "#nhan-vat", text: empty || "Chưa có nhân vật. Thêm ở mục Nhân vật để giữ mặt." })]));
+  };
+  const reload = async () => {
+    try { chars = (await api("/api/characters")).characters; } catch { chars = chars || []; }
+    render();
+  };
+  return { render, reload };
+}

@@ -29,10 +29,16 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `films.photo_keyframe` (scene action `keyframe-photo`, "Ảnh thật làm khung") opens a scene on the character's own
   best solo photo cut by `faces.frame_rect` (analysis rows keep `box`/`img`/`others`): Muse animates the real face,
   far closer than a drawn still (SFace ignores weight/age). `likeness._scan_size` shrinks images to 640 px before
-  scoring and faceqc retries at `DETECT_SIDE`: YuNet misses faces > ~450 px. `films.FACE_REFS` = 4 refs per person
+  scoring and faceqc retries at `DETECT_SIDE`: YuNet misses faces > ~450 px. `characters.FACE_REFS` = 4 refs per person
 - Face lock: `films.keyframe_todo` (people + new shot + not done) -> `Studio._face_lock` draws those keyframes
   (2 parallel) before `render_film`/`redo_stale`/scene redo render (`FACE_LOCK` status, `film.face_lock=False` off);
   `shot_prompt` puts the cast block first, `outfit_only` (photos carry the face), KHÔNG TRỘN MẶT for 2+ people
+- Character lock for every view (`characters`): `find_cast` (names / @names in a prompt), `cast_people` (shared ref
+  budget, kind per person), `lock_block`/`lock_line` (KHOÁ NHÂN VẬT + [图N] offset; animals/objects -> `kinds.lock_line`;
+  `lock_mode(prompt, body lock_mode)`: "mat" = face swap only, "nguoi" = whole person). Used by `long_specs(people=)`
+  (faces on EVERY part), Tạo video (`Studio._cast`, body `cast`, picked in the "Thêm nhân vật" dialog + names typed),
+  Hàng loạt (`build_specs(lock=)`, chips `castPicker`), Kho mẫu remake, Nhạc & Giọng. `voice_lock` adds [音频N] +
+  KHOÁ GIỌNG in quick/batch only when the prompt has speech
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
@@ -64,6 +70,18 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   (once per job, `<job>.face.json`, `weak` flag) -> ValueError -> re-render; `Runner(chain_ok=)` never chains
   from a `likeness.weak_clip` (next scene re-anchors on photos); cached last frames refresh when the clip is newer; scores come from the
   `faceqc` container (backend/faceqc, OpenCV YuNet+SFace on CPU, 127.0.0.1:18630); skipped when it is down
+  Non-film batches name their expected people in `<batch>/cast.json` (`likeness.save_cast`/`batch_people`). A rejected
+  render waits as `<job>.best`; if the re-render scores lower it is swapped back (`restored`). `clip_score` -> job
+  `face` in `Studio.batch` (badge in the UI), `/api/batches/<b>/redo {job}` = `Studio.redo_job` (non-film, `reset_clip`).
+  faceqc `/crop` with `rects` cuts boxes (faces.analyze), without = square portrait of the largest face
+- Nhạc & Giọng (web/music.js|css, view `#nhac`): `audio.py` (ffmpeg+stdlib: onset flux, Ellis DP beats,
+  downbeats from bass, bar energy = loudness + busyness, `find_sections`, speech `silences`/`speech_pieces`, `cut`);
+  `synth.py` stdlib synth (STYLES, cached notes, stems -> ffmpeg master, two-pass linear loudnorm keeps the build);
+  `music.py` library output/nhac/<id>/track.json (`plan_score` writer JSON -> `normalize_score`/`fit_bars`,
+  `fallback_score`, `score_grid` exact grid, `compose` chore `music-<id>`, uploads analysed by `musicqc-<id>`);
+  `beatvideo.py` projects output/<mv|gn>-<id>/project.json: mv = `cut_plan` (shots on bar lines, short in big
+  sections) + `write_shots` + `mv_specs` (song slice [音频1]); gn = voice pieces -> `voice_specs` (lip sync,
+  chained); `Studio._produce_beat` -> `beatvideo.assemble` (exact frames per span, original sound underneath)
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

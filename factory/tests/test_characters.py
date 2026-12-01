@@ -137,5 +137,71 @@ class CharacterTest(unittest.TestCase):
             ch.voice_from_clip(self.lib, self.char["id"], silent, "x")
 
 
+class CastLockTest(unittest.TestCase):
+    """The character menu must work in every view: names in a prompt, shared face budget, tokens."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+        self.lan = ch.new_character(self.lib, "Lan", "áo dài trắng", [(b"a", ".jpg"), (b"b", ".jpg")])
+        self.lan_anh = ch.new_character(self.lib, "Lan Anh", "", [(b"c", ".jpg")])
+        self.minh = ch.new_character(self.lib, "Minh", "", [(b"d", ".jpg")])
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_find_cast_whole_words_longest_name_first(self) -> None:
+        chars = self.lib.characters()
+        names = lambda text: [c["name"] for c in ch.find_cast(text, chars)]  # noqa: E731
+        self.assertEqual(names("@minh rủ Lan đi chợ"), ["Minh", "Lan"])       # order of mention, any case
+        self.assertEqual(names("Lan Anh cười"), ["Lan Anh"])                  # not also "Lan"
+        self.assertEqual(names("Lan Anh gặp Lan"), ["Lan Anh", "Lan"])
+        self.assertEqual(names("Lanh lảnh, Minhh"), [])                       # whole words only
+
+    def test_lock_block_shares_budget_numbers_tokens_and_fixes_sides(self) -> None:
+        people = ch.cast_people(self.lib, [self.lan, self.minh], budget=3)
+        self.assertEqual([(n, len(r), k) for n, _l, r, k in people], [("Lan", 1, "nguoi"), ("Minh", 1, "nguoi")])
+        paths, lines = ch.lock_block(people, offset=2)          # two user images come first
+        self.assertEqual(len(paths), 2)
+        self.assertIn("KHOÁ NHÂN VẬT Lan: giống hệt chủ thể trong [图3],", lines[0])
+        self.assertIn("trang phục cố định: áo dài trắng", lines[0])
+        self.assertIn("KHOÁ NHÂN VẬT Minh: giống hệt chủ thể trong [图4],", lines[1])
+        self.assertIn("Lan bên trái, Minh bên phải", lines[2])
+        squeezed = ch.cast_people(self.lib, [self.lan, self.minh], budget=1)  # no room left for Minh
+        paths, lines = ch.lock_block(squeezed)
+        self.assertEqual(len(paths), 1)
+        self.assertTrue(lines[1].startswith("NHÂN VẬT Minh:"))               # text lock only
+        self.assertEqual(ch.lock_block([]), ([], []))
+        self.assertEqual(ch.image_count(("a.PNG", "b.mp4", "c.webp", "d.mp3")), 2)
+
+    def test_lock_mode_face_only_or_whole_person_from_the_prompt(self) -> None:
+        self.assertEqual(ch.lock_mode("Thay mặt cô ca sĩ bằng Lan"), "mat")
+        self.assertEqual(ch.lock_mode("chỉ ghép mặt Minh vào"), "mat")
+        self.assertEqual(ch.lock_mode("thay cả người bằng Lan"), "nguoi")
+        self.assertEqual(ch.lock_mode("Lan mặc như trong ảnh đi dạo"), "nguoi")
+        self.assertEqual(ch.lock_mode("Lan đi dạo"), "")
+        self.assertEqual(ch.lock_mode("Lan đi dạo", "mat"), "mat")              # picked by hand wins
+        people = ch.cast_people(self.lib, [self.lan], budget=1)
+        face = ch.lock_block(people, 0, "mat")[1][0]
+        self.assertIn("CHỈ lấy khuôn mặt", face)
+        self.assertNotIn("trang phục cố định", face)                            # clothes come from the scene
+        whole = ch.lock_block(people, 0, "nguoi")[1][0]
+        self.assertIn("Lấy TOÀN BỘ con người trong [图1]", whole)
+        self.assertIn("(thêm: áo dài trắng)", whole)
+
+    def test_voice_lock_only_when_someone_speaks(self) -> None:
+        ch.set_voice(self.lib, self.minh["id"], b"mp3", ".mp3")
+        cast = [self.lib.character(self.lan["id"]), self.lib.character(self.minh["id"])]
+        self.assertEqual(ch.voice_lock(self.lib, cast, "Lan và Minh đi dạo trên phố"), ([], []))   # silent shot
+        paths, lines = ch.voice_lock(self.lib, cast, 'Minh nói "chào em"', offset=1)
+        self.assertEqual(Path(paths[0]).name, "giong.mp3")
+        self.assertTrue(lines[0].startswith("KHOÁ GIỌNG Minh:"))
+        self.assertIn("[音频2]", lines[0])                                         # after the user's audio
+        self.assertEqual(len(ch.voice_lock(self.lib, cast, "Minh: đi thôi")[0]), 1)  # a dialogue line
+        self.assertEqual(ch.voice_lock(self.lib, cast, "Minh nói", budget=0), ([], []))   # no free slot
+        self.assertEqual(ch.audio_count(("a.mp3", "b.jpg", "c.WAV")), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

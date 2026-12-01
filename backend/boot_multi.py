@@ -25,6 +25,10 @@ import uvicorn  # noqa: E402
 import app as muse2api  # noqa: E402
 
 PER_ACCOUNT = max(1, int(os.environ.get("MUSE2API_JOBS_PER_ACCOUNT", "1")))
+# A job lease older than this was never released (a job thread died or hung): a video times out
+# after MUSE2API_VIDEO_TIMEOUT (900 s) and a chat after 600 s, so 30 min is safely past any real job.
+# Without this, leaked leases block every account and all new tasks sit "queued" forever.
+LEASE_MAX = float(os.environ.get("MUSE2API_LEASE_MAX_SECONDS", "1800"))
 
 
 class MultiJobPool(muse2api.AccountPoolManager):
@@ -32,6 +36,26 @@ class MultiJobPool(muse2api.AccountPoolManager):
         super().__init__(store)
         self.jobs: dict[str, int] = {}   # generation leases per account
         self.solo: set[str] = set()      # exclusive leases (warm-up)
+        self.since: dict[str, list[float]] = {}   # start time of each job lease per account
+
+    def _expire(self) -> None:
+        """Drop job leases held longer than LEASE_MAX (caller holds self.cond)."""
+        now = time.monotonic()
+        for aid, starts in list(self.since.items()):
+            stale = [t for t in starts if now - t > LEASE_MAX]
+            if not stale:
+                continue
+            self.since[aid] = [t for t in starts if now - t <= LEASE_MAX]
+            left = max(0, self.jobs.get(aid, 0) - len(stale))
+            print(f"[boot_multi] account {aid}: {len(stale)} job lease(s) older than {LEASE_MAX:.0f}s "
+                  f"released (leaked)", flush=True)
+            if left:
+                self.jobs[aid] = left
+            else:
+                self.jobs.pop(aid, None)
+                self.since.pop(aid, None)
+                if aid not in self.solo:
+                    self.busy_accounts.discard(aid)
 
     def _blocked(self, exclusive: bool) -> set[str]:
         """Accounts this lease may not take: any busy one for exclusive work; for a job,
@@ -49,6 +73,7 @@ class MultiJobPool(muse2api.AccountPoolManager):
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise muse2api.MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
+                self._expire()
                 blocked = self._blocked(exclusive)
                 acc = None
                 if account_id:
@@ -74,6 +99,7 @@ class MultiJobPool(muse2api.AccountPoolManager):
                         self.solo.add(aid)
                     else:
                         self.jobs[aid] = self.jobs.get(aid, 0) + 1
+                        self.since.setdefault(aid, []).append(time.monotonic())
                     return acc
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
@@ -88,10 +114,13 @@ class MultiJobPool(muse2api.AccountPoolManager):
                 self.solo.discard(account_id)
             elif self.jobs.get(account_id, 0) > 1:
                 self.jobs[account_id] -= 1
+                if self.since.get(account_id):
+                    self.since[account_id].pop(0)      # the oldest lease ends first (good enough)
                 self.cond.notify_all()
                 return
             else:
                 self.jobs.pop(account_id, None)
+                self.since.pop(account_id, None)
             self.busy_accounts.discard(account_id)  # manual operations land here too
             self.cond.notify_all()
 

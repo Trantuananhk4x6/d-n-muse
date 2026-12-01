@@ -1,13 +1,15 @@
 // Vector AI front end. No framework: small render helpers + polling.
 import { $, QUICK, titles, h, api, toast, clock, batchLabel, renderOnce, videoEl, videoTile,
-         workingTile, failedTile, shortError, openPlayer, readImage, automated } from "./core.js";
+         workingTile, failedTile, shortError, openPlayer, readImage, automated, faceBadge,
+         redoClip, postRaw } from "./core.js";
 import { refreshFilms, refreshCharacters } from "./films.js";
 import { refreshSamples } from "./samples.js";
-import { initBatch, loadDraft, refreshMedia } from "./batch.js";
+import { initBatch, loadDraft, refreshMedia, reloadBatchCast } from "./batch.js";
 import { refreshCampaigns } from "./campaign.js";
 import { initRemix } from "./remix.js";
+import { refreshMusic, reloadMusicCast } from "./music.js";
 
-const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "quang-cao", "thu-vien", "tai-khoan"];
+const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "nhac", "quang-cao", "thu-vien", "tai-khoan"];
 
 const state = {
   view: "tao",
@@ -30,6 +32,12 @@ function show(route) {
   state.arg = arg || null;
   document.querySelectorAll("dialog[open]").forEach((d) => d.close());
   for (const v of VIEWS) $(`#view-${v}`).hidden = v !== state.view;
+  if (state.view === "loat") {
+    reloadBatchCast();
+    const open = sessionStorage.getItem("open-batch");    // "Xem từng cảnh" from Nhạc & Giọng
+    if (open) { sessionStorage.removeItem("open-batch"); state.openBatch = open; }
+  }
+  if (state.view === "nhac") reloadMusicCast();
   document.querySelectorAll(".nav a").forEach((a) => {
     if (a.dataset.view === state.view) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -99,9 +107,9 @@ async function refreshCreate() {
     () => work.map(workingTile));
 
   const done = recent.sort(byNewest).slice(0, 24).map(([, j]) => j);
-  renderOnce($("#recent"), JSON.stringify(done.map((j) => [j.id, j.status, j.url])), () =>
+  renderOnce($("#recent"), JSON.stringify(done.map((j) => [j.id, j.status, j.url, j.face])), () =>
     done.length ? done.map((j) => j.status === "done"
-      ? videoTile({ ...j, batch: QUICK, kind: j.kind || "clip" }) : failedTile(j))
+      ? videoTile({ ...j, batch: QUICK, kind: j.kind || "clip", onRedo: () => redoClip(QUICK, j.id).then(tick) }) : failedTile(j))
       : [h("div", { class: "empty" }, h("strong", { text: "Chưa có video nào" }),
           "Viết mô tả ở trên rồi bấm Tạo video.")]);
 }
@@ -134,22 +142,6 @@ const DOC_RE = /\.(docx?|xlsx?|pptx?|pdf|txt|md|csv|tsv|srt|vtt|json)$/i;
 const AV_RE = /\.(mp4|mov|webm|m4v|mkv|avi|mp3|wav|m4a|aac|ogg)$/i;
 const refCount = () => state.refs.length + state.media.length + state.cast.length;   // each character takes >= 1 slot
 const MAX_CAST = 4;
-
-function postRaw(url, file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${url}?name=${encodeURIComponent(file.name)}`);
-    xhr.setRequestHeader("X-Studio", "1");
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100)); };
-    xhr.onload = () => {
-      let data = {};
-      try { data = JSON.parse(xhr.responseText); } catch { /* non-JSON error page */ }
-      xhr.status === 200 ? resolve(data) : reject(new Error(data.error || `lỗi ${xhr.status}`));
-    };
-    xhr.onerror = () => reject(new Error("mất kết nối tới studio"));
-    xhr.send(file);
-  });
-}
 
 async function attachOne(file) {
   const isDoc = DOC_RE.test(file.name);
@@ -294,10 +286,11 @@ $("#composer").addEventListener("submit", async (e) => {
                                           media: state.media.map((m) => m.id),
                                           cast: state.cast.map((c) => c.id),
                                           docs: docs.map((d) => ({ name: d.name, text: d.text })) });
-    toast(docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
+    const kept = res.cast?.length ? ` Giữ mặt: ${res.cast.join(", ")}.` : "";
+    toast((docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
       : res.parts ? `Muse đang chia thành ${res.parts} đoạn. Video sẵn sàng sau khoảng ${res.parts * 2} phút.`
       : res.ids.length > 1 ? `Đã gửi ${res.ids.length} bản. Mỗi bản mất khoảng 2 phút.`
-      : "Đã gửi. Video sẵn sàng sau khoảng 2 phút.");
+      : "Đã gửi. Video sẵn sàng sau khoảng 2 phút.") + kept);
     refreshCreate();
   } catch (err) { toast(err.message, true); }
   finally { btn.disabled = false; }
@@ -359,7 +352,7 @@ async function renderDetail(name, force) {
   if (!box) return;
   let d;
   try { d = await api(`/api/batches/${name}`); } catch (e) { box.textContent = e.message; return; }
-  const sig = JSON.stringify([d.jobs.map((j) => [j.id, j.status, j.error]), d.finals.map((f) => f.url), d.log.length]);
+  const sig = JSON.stringify([d.jobs.map((j) => [j.id, j.status, j.error, j.face]), d.finals.map((f) => f.url), d.log.length]);
   if (!force && box.dataset.sig === sig) return;
   box.dataset.sig = sig;
   const groups = new Set(d.jobs.map((j) => j.group).filter(Boolean));
@@ -381,8 +374,13 @@ async function renderDetail(name, force) {
     h("td", { text: j.id }),
     h("td", {}, h("span", { class: `state-chip ${j.status}`, text: label[j.status] || j.status })),
     h("td", {}, j.prompt, j.error && j.status !== "done" ? h("div", { class: "err", text: shortError(j.error) }) : null),
+    h("td", { class: "job-face" }, faceBadge(j.face)),
     h("td", {}, j.url ? h("a", { class: "link", href: "#", text: "Xem",
-      onclick: (e) => { e.preventDefault(); openPlayer({ ...j, batch: name }); } }) : null))))));
+      onclick: (e) => { e.preventDefault(); openPlayer({ ...j, batch: name }); } }) : null,
+      (j.status === "done" || j.status === "failed") && !name.startsWith("phim-")
+        ? h("a", { class: "link", href: "#", text: " · Dựng lại",
+            onclick: (e) => { e.preventDefault(); if (confirm("Dựng lại clip này? Sẽ tốn một lượt Muse.")) redoClip(name, j.id).then(() => renderDetail(name, true)); } })
+        : null))))));
   if (d.log.length) parts.push(h("div", { class: "log", text: d.log.join("\n") }));
   box.replaceChildren(...parts);
 }
@@ -531,6 +529,7 @@ async function refreshView() {
   else if (state.view === "nhan-vat") await refreshCharacters();
   else if (state.view === "kho-mau") await refreshSamples();
   else if (state.view === "quang-cao") await refreshCampaigns(state.arg);
+  else if (state.view === "nhac") await refreshMusic();
 }
 let mediaLoaded = false;   // tray loads once; uploads refresh it themselves
 let ticking = false;

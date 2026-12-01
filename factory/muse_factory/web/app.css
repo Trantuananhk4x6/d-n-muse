@@ -202,6 +202,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
                      background: #000B; color: #fff; font-size: 12px; font-weight: 600;
                      font-variant-numeric: tabular-nums; }
 .tile-frame .badge.final { background: var(--accent); color: var(--accent-ink); }
+.face-badge { display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 600;
+              background: #000B; color: #fff; white-space: nowrap; }
+.tile-frame .face-badge { position: absolute; right: 8px; bottom: 8px; }
+.face-badge.good { background: var(--green); color: #06210F; }
+.face-badge.ok { background: var(--amber); color: var(--accent-ink); }
+.face-badge.bad { background: var(--red); color: #2A0805; }
+.tile-redo { align-self: flex-start; margin-top: 2px; }
 .tile p { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.4;
           display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .tile p.err { color: var(--red); }

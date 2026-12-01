@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import identity, kinds
-from .characters import face_refs, voice_ref
+from .characters import FACE_REFS, face_refs, image_count, lock_block, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
 from .faces import Detector, frame_rect
@@ -56,7 +56,6 @@ ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân
            "động theo cơ thể.")
 REAL_SKIN = "Người thật quay bằng máy điện ảnh: da có lỗ chân lông, tóc từng sợi, bề mặt da tự nhiên."
 MAX_REFS = 10         # muse2api accepts at most 10 reference files per job (images + audio + video)
-FACE_REFS = 4         # face photos per person at most: several real photos lock a face better than one
 MAX_CHAIN = 4         # after this many chained shots, re-anchor faces on the character photos
 EDIT_VERSION = 6      # bump when the editing recipe changes so finished episodes re-assemble
 NO_TEXT = "RÀNG BUỘC: không chèn chữ, phụ đề hay logo lên hình; không đổi mặt nhân vật."
@@ -1034,11 +1033,16 @@ def plan_beats(client: MuseClient, prompt: str, parts: int, seconds: int) -> lis
 
 
 def long_specs(prompt: str, aspect: str, seconds: int, images: tuple[str, ...], base_id: str,
-               beats: list[str], extra: str = "") -> list[JobSpec]:
+               beats: list[str], extra: str = "",
+               people: list[tuple[str, str, tuple[str, ...]]] | None = None) -> list[JobSpec]:
     """Part 1 carries the reference images; each later part continues from the previous
-    part's last frame (the runner drops the ⟦…⟧ line when that frame is missing)."""
+    part's last frame (the runner drops the ⟦…⟧ line when that frame is missing).
+    people (characters.cast_people): their face photos ride along on EVERY part, after the
+    user's images on part 1 and after the chained frame on later parts, so a face is never
+    rebuilt from a previous frame alone (that is how long videos forgot faces)."""
     durations = long_parts(seconds)
     n = len(durations)
+    first_images = image_count(images)
     specs: list[JobSpec] = []
     for i, dur in enumerate(durations, start=1):
         lines = [f"Đoạn {i}/{n} của một video liền mạch dài {seconds} giây.",
@@ -1047,8 +1051,10 @@ def long_specs(prompt: str, aspect: str, seconds: int, images: tuple[str, ...], 
             lines.append("⟦[图1] là khung hình cuối của đoạn trước: bắt đầu từ đúng khung đó, "
                          "nối tiếp liền mạch hành động, bối cảnh và ánh sáng.⟧")
         lines.append(f"ĐOẠN NÀY: {beats[i - 1] if i - 1 < len(beats) else GENERIC_BEAT}")
+        faces, locks = lock_block(people or [], first_images if i == 1 else 1)
+        lines.extend(locks)
         specs.append(JobSpec(job_id=f"{base_id}-d{i:02d}", prompt="\n".join(lines), aspect=aspect, duration=dur,
-                             images=images if i == 1 else (), group=base_id, order=i, extra=extra,
+                             images=(images if i == 1 else ()) + tuple(faces), group=base_id, order=i, extra=extra,
                              after=f"{base_id}-d{i - 1:02d}" if i > 1 else "", chain=i > 1))
     return specs
 

@@ -10,14 +10,17 @@ Calibrated on 28 real Muse clips (2026-12-01): typical scores 0.15-0.45, OpenCV'
 line is 0.36, so Muse rarely keeps a face exactly. A hard threshold would reject a third of all
 clips and burn quota, hence: reject only a clear miss (< REJECT_BELOW) and only once per job.
 
-The check is optional: no container, no film, no expected people or no large face -> pass.
+The check is optional: no container, no expected people or no large face -> pass. Quick videos,
+batches and sample remakes are checked too when they were given library characters (cast.json).
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -26,6 +29,7 @@ import urllib.request
 from pathlib import Path
 
 from .characters import face_refs
+from .jsonfile import read_json, write_json
 from .films import find_scene
 from .library import Library
 from .media import require
@@ -43,6 +47,7 @@ MIN_FACE_PX = 80       # faces smaller than this are too small to judge
 SCAN_SIDE = 1920       # images are shrunk to this before scoring: enough to keep the faces of a 16:9
                        # two-shot above MIN_FACE_PX (640 dropped them all); faceqc itself rescans big portraits
 JOB_RE = re.compile(r"^t(\d{2})-(s[0-9a-f]{6})(?:-b\d+)?$")
+CAST_FILE = "cast.json"   # non-film batches: {job_id: [character ids]} next to clips/
 
 
 class FaceQC:
@@ -98,6 +103,36 @@ def _scan_size(image: Path) -> bytes:
                           "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
                          capture_output=True, timeout=60)
     return out.stdout or image.read_bytes()
+
+
+def save_cast(batch_folder: Path, jobs: dict[str, list[str]]) -> None:
+    """Remember which library characters each job of a non-film batch should show."""
+    path = batch_folder / CAST_FILE
+    try:
+        known = read_json(path)
+    except (OSError, ValueError):
+        known = {}
+    if not isinstance(known, dict):
+        known = {}
+    known.update({job: list(cids) for job, cids in jobs.items()})
+    batch_folder.mkdir(parents=True, exist_ok=True)
+    write_json(path, {job: cids for job, cids in known.items() if cids})
+
+
+def batch_people(lib: Library, batch_folder: Path, job: str) -> dict[str, list[Path]]:
+    """Expected faces of a quick / batch / remake clip, from its batch's cast.json."""
+    try:
+        cids = (read_json(batch_folder / CAST_FILE) or {}).get(job) or []
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out: dict[str, list[Path]] = {}
+    for cid in cids:
+        if _exists(lib, cid):
+            char = lib.character(cid)
+            refs = face_refs(lib, char, 3)
+            if refs:
+                out[char["name"]] = [Path(r) for r in refs]
+    return out
 
 
 def sample_frames(clip: Path, folder: Path, fps: float = FPS, limit: int = 24) -> list[Path]:
@@ -200,17 +235,21 @@ def weak_clip(clip: Path) -> bool:
 
 
 def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
-    """Score one rendered film clip; raise ValueError when its faces clearly drifted."""
+    """Score one rendered clip; raise ValueError when its faces clearly drifted. Film clips
+    know their people from the scene, other batches from their cast.json."""
     batch, job = clip.parent.parent.name, clip.stem
     m = JOB_RE.match(job)
-    if not batch.startswith("phim-") or not m:
+    if batch.startswith("phim-") and m:
+        try:
+            film = lib.film(batch[5:])
+            _e, _s, scene = find_scene(film, m.group(2))
+        except LookupError:
+            return None
+        people = expected_people(lib, film, scene)
+    elif not batch.startswith("phim-"):
+        people = batch_people(lib, clip.parent.parent, job)
+    else:
         return None
-    try:
-        film = lib.film(batch[5:])
-        _e, _s, scene = find_scene(film, m.group(2))
-    except LookupError:
-        return None
-    people = expected_people(lib, film, scene)
     if not people or not qc.available():
         return None
     with tempfile.TemporaryDirectory() as tmp:
@@ -223,16 +262,30 @@ def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
             return None  # the checker failing must never block a render
     sidecar = clip.with_suffix(".face.json")
     try:
-        rejected = int(json.loads(sidecar.read_text(encoding="utf-8")).get("rejected") or 0)
-    except (OSError, ValueError, AttributeError):
-        rejected = 0
+        before = json.loads(sidecar.read_text(encoding="utf-8"))
+        before = before if isinstance(before, dict) else {}
+    except (OSError, ValueError):
+        before = {}
+    rejected = int(before.get("rejected") or 0)
+    best = before.get("best") if isinstance(before.get("best"), dict) else None
+    keep = best_path(clip)
     summary = {**summarise(result), "people": sorted(people), "checked": time.time()}
     reason = judge(summary, rejected)
-    summary["rejected"] = rejected + (1 if reason else 0)
-    summary["weak"] = not reason and is_weak(summary)
-    sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     if reason:
+        # the re-render may come out worse: keep the better-scoring of the two
+        if best is None or not keep.is_file() or _summary_median(summary) > _summary_median(best):
+            shutil.copyfile(clip, keep)
+            best = {k: summary.get(k) for k in ("faces", "median", "low", "refs")}
+        sidecar.write_text(json.dumps({**summary, "rejected": rejected + 1, "weak": False, "best": best},
+                                      ensure_ascii=False), encoding="utf-8")
         raise ValueError(reason)
+    summary["rejected"] = rejected
+    summary["weak"] = is_weak(summary)    # passing but doubtful: never chain from it
+    if best is not None and keep.is_file() and summary["median"] is not None and _summary_median(best) > _summary_median(summary):
+        os.replace(keep, clip)            # the earlier render had the truer face
+        summary.update(best, restored=True)
+    keep.unlink(missing_ok=True)
+    sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     return summary
 
 
@@ -249,3 +302,28 @@ def image_people_score(lib: Library, qc: FaceQC, film: dict, scene: dict, image:
     if not faces:
         return None
     return min(max((f["scores"].get(name, 0.0) for f in faces), default=0.0) for name in people)
+
+
+def best_path(clip: Path) -> Path:
+    """Where the better-faced earlier render of a job waits while it is re-rendered."""
+    return clip.with_suffix(".best")
+
+
+def _summary_median(summary: dict) -> float:
+    value = summary.get("median")
+    return float(value) if isinstance(value, (int, float)) else -1.0
+
+
+def clip_score(clip: Path) -> float | None:
+    """Typical face score of a finished clip (None = not checked or no large face)."""
+    try:
+        value = json.loads(clip.with_suffix(".face.json").read_text(encoding="utf-8")).get("median")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return round(float(value), 3) if isinstance(value, (int, float)) else None
+
+
+def reset_clip(clip: Path) -> None:
+    """A manual re-render starts the face check over (fresh retry budget, no kept take)."""
+    clip.with_suffix(".face.json").unlink(missing_ok=True)
+    best_path(clip).unlink(missing_ok=True)

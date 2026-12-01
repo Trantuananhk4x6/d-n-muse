@@ -1,0 +1,308 @@
+"""Videos made from sound.
+
+Music video ("mv"): a library song is cut into shots on bar lines (shorter shots where the
+song is big, longer where it is calm), the writer gives every shot a picture that fits its
+section, Muse renders each shot (the matching slice of the song rides along as [音频1] so the
+motion follows the rhythm, library characters are locked), and the clips are cut to exactly
+their shot length and laid on the song: every cut lands on a beat.
+
+Voice video ("gn"): a voice recording is split at its pauses into pieces of at most 9 s; each
+piece is one Muse clip of the speaker saying exactly that audio ([音频1], lip sync), and the
+original recording runs under the joined clips, so picture and voice stay in sync.
+
+A project lives next to its batch: output/<mv|gn>-<id>/project.json.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from pathlib import Path
+
+from . import audio
+from .characters import lock_block
+from .client import ApiError, MuseClient
+from .errors import FactoryError, vi_reason
+from .jobs import JobSpec
+from .jsonfile import read_json, write_json
+from .media import SIZES, _ffmpeg, finish_video, probe, write_srt
+from .writer import extract_json
+
+KINDS = {"mv": "Video theo nhạc", "gn": "Video theo giọng nói"}
+PROJECT = "project.json"
+SHOT_MAX = 9.5          # a shot fits one Muse clip (10 s) with a little slack
+PACES = {"cham": (5.5, 9.0), "vua": (3.2, 6.5), "nhanh": (1.8, 4.0)}   # shot seconds: big .. calm sections
+MAX_CLIPS = 120
+WRITE_CHUNK = 24        # shots per writer call
+LEVEL_VI = {"low": "đoạn lắng, nhẹ", "mid": "đoạn vừa, đang lên", "high": "cao trào, bùng nổ"}
+FPS = 24
+CAMERAS = ("cận mặt, nhìn vào ống kính", "trung cảnh ngang ngực", "cận mặt hơi nghiêng 3/4",
+           "trung cảnh, máy đẩy chậm vào", "cận mặt, máy trượt ngang nhẹ")
+_SING = re.compile(r"(?<!\w)(hát|ca sĩ|hát nhép|lip ?sync|trình diễn|biểu diễn|cover|rap)(?!\w)", re.IGNORECASE)
+
+
+def project_path(batch_folder: Path) -> Path:
+    return batch_folder / PROJECT
+
+
+def read_project(batch_folder: Path) -> dict:
+    return read_json(project_path(batch_folder))  # type: ignore[return-value]
+
+
+def save_project(batch_folder: Path, project: dict) -> dict:
+    write_json(project_path(batch_folder), project)
+    return project
+
+
+# ---- music video: shots on the beat ------------------------------------------------------
+def cut_plan(grid: dict, pace: str = "vua", start: float = 0.0, end: float | None = None,
+             max_clips: int = MAX_CLIPS) -> list[dict]:
+    """Shots (start, end, energy, level, section) that begin and end on bar lines and never
+    cross a section change. Busy sections get short shots, calm ones long shots."""
+    seconds = float(grid["seconds"])
+    end = seconds if end is None or end <= 0 else min(seconds, end)
+    bars = [b for b in grid.get("bars") or [] if b < end - 0.5]
+    if not bars:
+        raise FactoryError("Bài nhạc chưa có nhịp, hãy phân tích lại")
+    start_bar = min(bars, key=lambda b: (b < start - 0.25, abs(b - start)))
+    lines = [b for b in bars if b >= start_bar - 1e-6]
+    bar_len = (lines[-1] - lines[0]) / (len(lines) - 1) if len(lines) > 1 else 240.0 / float(grid.get("bpm") or 120)
+    sections = grid.get("sections") or [{"start": 0.0, "end": seconds, "energy": 0.5, "level": "mid", "name": ""}]
+    levels = grid.get("levels") or []
+    all_bars = grid.get("bars") or []
+
+    def section_at(t: float) -> dict:
+        return next((s for s in sections if s["start"] - 1e-3 <= t < s["end"]), sections[-1])
+
+    def energy_at(t: float) -> float:
+        k = max(0, min(len(levels) - 1, next((i for i, b in enumerate(all_bars) if b > t + 1e-3), len(all_bars)) - 1))
+        return float(levels[k]) if levels else float(section_at(t).get("energy") or 0.5)
+
+    stretch = 1.0
+    for _ in range(8):
+        hi, lo = (x * stretch for x in PACES.get(pace, PACES["vua"]))
+        shots: list[dict] = []
+        i = 0
+        stop = len(lines)
+        while i < stop:
+            t0 = lines[i]
+            sec = section_at(t0)
+            e = energy_at(t0)
+            want = lo - (lo - hi) * e          # calm -> lo (long), big -> hi (short)
+            n = max(1, int(want / bar_len + 0.3))   # lean short: a chorus shot of 1.7 bars -> 1 bar
+            while n > 1 and n * bar_len > SHOT_MAX:
+                n -= 1
+            j = i + 1
+            while j < stop and j - i < n and section_at(lines[j]) is sec:
+                j += 1
+            t1 = lines[j] if j < stop else end
+            if t1 - t0 > SHOT_MAX:             # very slow songs: a bar longer than one clip
+                t1 = t0 + bar_len / 2 if bar_len / 2 <= SHOT_MAX else t0 + SHOT_MAX
+                lines.insert(i + 1, t1)
+                stop += 1
+                j = i + 1
+            if t1 - t0 >= 0.6:
+                shots.append({"start": round(t0, 3), "end": round(t1, 3), "energy": round(e, 2),
+                              "level": sec.get("level") or audio.level_name(e), "section": sec.get("name") or ""})
+            elif shots:                       # a scrap at the very end joins the last shot
+                shots[-1]["end"] = round(t1, 3)
+            i = j
+        if len(shots) <= max_clips:
+            break
+        stretch *= len(shots) / max_clips * 1.05
+    for n, s in enumerate(shots, start=1):
+        s["i"] = n
+    return shots[:max_clips]
+
+
+SHOTS_PROMPT = """Bạn là đạo diễn MV. Ý tưởng video: "{brief}"
+{cast}Bài nhạc {bpm} BPM. Viết đúng {n} cảnh quay (cảnh {first} đến {last}), mỗi cảnh một câu tiếng Việt
+2-3 dòng: ai/cái gì, làm gì, ở đâu, ánh sáng, góc máy và chuyển động máy. Mỗi cảnh hợp với đoạn nhạc của nó:
+{rows}
+Quy tắc: cao trào thì hành động mạnh, máy chuyển động nhanh, cảnh rộng hoặc cận cực; đoạn lắng thì chậm, tĩnh,
+chi tiết cảm xúc. Câu chuyện đi theo thứ tự, liền mạch, không lặp cảnh. Gọi nhân vật đúng tên. Không chữ, không
+logo. {sing}
+Trả về DUY NHẤT JSON: {{"shots": ["cảnh {first}", "..."]}}"""
+
+
+def write_shots(client: MuseClient, brief: str, shots: list[dict], cast: list[str], bpm: float,
+                sing: bool) -> tuple[list[str], str]:
+    """(one picture per shot, warning). Chunked; any chunk that fails gets the fallback."""
+    out: list[str] = []
+    warning = ""
+    cast_line = f"Nhân vật: {', '.join(cast)} (đã có ảnh khoá mặt).\n" if cast else ""
+    sing_line = ("Nhân vật chính hát nhép theo bài ở các cảnh cận và trung." if sing
+                 else "Không ai hát hay nói, chỉ có hình ảnh theo nhạc.")
+    for k in range(0, len(shots), WRITE_CHUNK):
+        part = shots[k:k + WRITE_CHUNK]
+        rows = "\n".join(f"{s['i']}. {s['end'] - s['start']:.1f}s, {s['section']} ({LEVEL_VI[s['level']]})"
+                         for s in part)
+        try:
+            data = extract_json(client.chat(SHOTS_PROMPT.format(
+                brief=brief[:900], cast=cast_line, bpm=round(bpm), n=len(part), first=part[0]["i"],
+                last=part[-1]["i"], rows=rows, sing=sing_line)))
+            texts = [str(x).strip() for x in data.get("shots") or [] if str(x).strip()]
+        except (ApiError, FactoryError) as exc:
+            texts = []
+            warning = f"AI chưa viết được cảnh ({vi_reason(str(exc))}), đã dùng ý tưởng gốc cho các cảnh."
+        for n, s in enumerate(part):
+            out.append(texts[n][:900] if n < len(texts) else fallback_shot(brief, s, len(out)))
+    return out, warning
+
+
+def fallback_shot(brief: str, shot: dict, n: int) -> str:
+    moves = {"low": ("máy đứng yên, chuyển động chậm, ánh sáng dịu", "cận chi tiết cảm xúc, máy trôi nhẹ"),
+             "mid": ("trung cảnh, máy trượt ngang theo nhân vật", "máy đẩy chậm vào, nhịp đều"),
+             "high": ("góc rộng, máy bay vòng nhanh quanh nhân vật", "cận mạnh, máy rung theo nhịp, chuyển động dứt khoát")}
+    move = moves[shot["level"]][n % 2]
+    return f"{brief[:500].rstrip(' .!?')}. {move[0].upper()}{move[1:]}."
+
+
+def mv_specs(project: dict, shots: list[dict], texts: list[str], people: list, mode: str,
+             song: Path, refs_dir: Path, aspect: str, rhythm: bool) -> list[JobSpec]:
+    """One job per shot: picture + rhythm + lock; [音频1] = that slice of the song."""
+    specs = []
+    sing = bool(project.get("sing"))
+    faces, locks = lock_block(people, 0, mode)
+    for shot, text in zip(shots, texts):
+        length = shot["end"] - shot["start"]
+        refs: list[str] = []
+        lines = [text]
+        if rhythm:
+            ref = audio.cut(song, refs_dir / f"nhac-{shot['i']:03d}.m4a", shot["start"], length, fade=0.02)
+            refs.append(str(ref))
+            lines.append(f"NHỊP NHẠC: [音频1] là đoạn nhạc của cảnh này ({round(project.get('bpm') or 0)} BPM, "
+                         f"{LEVEL_VI[shot['level']]}): chuyển động người và máy quay theo đúng nhịp [音频1]."
+                         + (" Nhân vật hát nhép khớp lời trong [音频1]." if sing else
+                            " [音频1] chỉ để bắt nhịp, không ai hát hay nói."))
+        else:
+            lines.append(f"NHỊP: {round(project.get('bpm') or 0)} BPM, {LEVEL_VI[shot['level']]}; chuyển động theo nhịp.")
+        lines.extend(locks)
+        lines.append("Không chữ, không phụ đề, không logo, không hình mờ.")
+        specs.append(JobSpec(job_id=f"c{shot['i']:03d}", prompt="\n\n".join([lines[0], "\n".join(lines[1:])]),
+                             aspect=aspect, duration=min(10, max(3, math.ceil(length + 0.6))),
+                             images=tuple(refs) + tuple(faces), order=shot["i"]))
+    return specs
+
+
+# ---- voice video: lip-synced pieces --------------------------------------------------------
+def split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?…;:])\s+|\n+", (text or "").strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def assign_lines(pieces: list[tuple[float, float]], transcript: str) -> list[str]:
+    """Spread the transcript over the pieces by time (more seconds = more words)."""
+    sentences = split_sentences(transcript)
+    if not sentences or not pieces:
+        return [""] * len(pieces)
+    total_chars = sum(len(s) for s in sentences)
+    total_time = pieces[-1][1] - pieces[0][0] or 1.0
+    out: list[list[str]] = [[] for _ in pieces]
+    seen = 0
+    for s in sentences:
+        mid = (seen + len(s) / 2) / total_chars * total_time + pieces[0][0]
+        k = next((i for i, (a, b) in enumerate(pieces) if a <= mid < b), len(pieces) - 1)
+        out[k].append(s)
+        seen += len(s)
+    return [" ".join(x) for x in out]
+
+
+def voice_specs(pieces: list[tuple[float, float]], lines: list[str], voice: Path, refs_dir: Path,
+                speaker: str, scene: str, people: list, mode: str, aspect: str, chain: bool) -> list[JobSpec]:
+    specs = []
+    prev = ""
+    for n, ((a, b), said) in enumerate(zip(pieces, lines), start=1):
+        ref = audio.cut(voice, refs_dir / f"giong-{n:03d}.m4a", a, b - a)
+        linked = chain and n > 1
+        faces, locks = lock_block(people, 1 if linked else 0, mode)
+        who = speaker or "Nhân vật chính"
+        words = f' Lời: "{said}".' if said else ""
+        lines = [f"{scene.strip() or 'Một người nói chuyện tự nhiên với người xem.'} Góc máy: {CAMERAS[(n - 1) % len(CAMERAS)]}.",
+                 f"NÓI THEO GIỌNG: {who} nói đúng lời trong [音频1], khẩu hình khớp từng âm tiết, bắt đầu nói ngay "
+                 f"khung đầu và ngừng khi [音频1] ngừng; giọng, nhịp và cảm xúc như [音频1].{words} Ngoài {who} "
+                 f"không ai nói, không nhạc nền.", *locks,
+                 "Biểu cảm và cử chỉ tay tự nhiên theo lời nói. Không chữ, không phụ đề, không logo."]
+        job = f"p{n:03d}"
+        specs.append(JobSpec(job_id=job, prompt="\n\n".join([lines[0], "\n".join(lines[1:])]), aspect=aspect,
+                             duration=min(10, max(2, math.ceil(b - a + 0.3))), images=(str(ref), *faces),
+                             order=n, after=prev if linked else "", chain=linked))
+        prev = job
+    return specs
+
+
+# ---- assembly --------------------------------------------------------------------------------
+def _frames(t: float) -> int:
+    return int(round(t * FPS))
+
+
+def exact_part(clip: Path, dest: Path, frames: int, aspect: str, head: float = 0.0) -> Path:
+    """Exactly `frames` frames of a clip (house size, 24 fps, no sound); a clip shorter than
+    that holds its last frame."""
+    if dest.is_file() and dest.stat().st_mtime >= clip.stat().st_mtime:
+        return dest
+    width, height = SIZES.get(aspect, SIZES["9:16"])
+    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,"
+          f"fps={FPS},tpad=stop_mode=clone:stop_duration=4,trim=end_frame={frames},setpts=PTS-STARTPTS,format=yuv420p")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.stem + ".tmp.mp4")
+    _ffmpeg(["-ss", f"{head:.3f}", "-i", str(clip), "-an", "-vf", vf, "-c:v", "libx264", "-preset", "medium",
+             "-crf", "18", "-r", str(FPS), "-video_track_timescale", "90000", str(tmp)], 600, "cắt cảnh theo nhịp")
+    tmp.replace(dest)
+    return dest
+
+
+def head_skip(clip: Path, length: float) -> float:
+    """Skip Muse's slow first frames when the clip has room to spare (music videos only)."""
+    try:
+        spare = probe(clip).seconds - length
+    except ValueError:
+        return 0.0
+    return round(max(0.0, min(0.4, spare - 0.05)), 3)
+
+
+def assemble(clips: list[Path | None], spans: list[tuple[float, float]], sound: Path, dest: Path,
+             aspect: str, *, skip_head: bool, music_bed: Path | None = None,
+             srt_lines: list[str] | None = None, burn: bool = False, polish: bool = False) -> Path:
+    """Clips cut to exactly their spans, joined, with `sound` (the song / the voice) from the
+    first span's start. A missing clip is covered by the previous one held a little longer."""
+    if not any(clips):
+        raise FactoryError("Chưa có cảnh nào dựng xong")
+    work = dest.parent / ".beat"
+    parts: list[Path] = []
+    origin = spans[0][0]
+    last: Path | None = None
+    for n, (clip, (a, b)) in enumerate(zip(clips, spans), start=1):
+        frames = _frames(b - origin) - _frames(a - origin)
+        if frames <= 0:
+            continue
+        src = clip or last
+        if src is None:
+            src = next(c for c in clips if c)
+        head = head_skip(src, b - a) if skip_head and clip else 0.0
+        parts.append(exact_part(src, work / f"{n:03d}-{src.stem}-{frames}-{int(head * 1000)}.mp4", frames, aspect, head))
+        last = clip or last
+    listing = work / "list.txt"
+    listing.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in parts), encoding="utf-8")
+    total = (_frames(spans[-1][1] - origin)) / FPS
+    joined = work / "joined.mp4"
+    end = max(0.0, total - 0.5)
+    _ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing), "-ss", f"{origin:.3f}", "-t", f"{total:.3f}",
+             "-i", str(sound), "-map", "0:v", "-map", "1:a", "-vf", f"fade=t=in:d=0.2,fade=t=out:st={end:.3f}:d=0.5",
+             "-af", f"aresample=48000,afade=t=in:d=0.05,afade=t=out:st={end:.3f}:d=0.5",
+             "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "aac", "-b:a", "192k",
+             "-shortest", "-movflags", "+faststart", str(joined)], 1800, "ghép video theo âm thanh")
+    srt = None
+    if srt_lines and any(srt_lines):
+        srt = write_srt([(a - origin, b - origin, text) for (a, b), text in zip(spans, srt_lines)],
+                        dest.with_suffix(".srt"))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not polish and music_bed is None and not (burn and srt):
+        os.replace(joined, dest)          # a song keeps its own mastering (no second loudnorm)
+    else:                                 # a voice: music bed ducked under it, subtitles, -14 LUFS
+        finish_video(joined, dest, aspect=aspect, srt=srt, burn=burn and srt is not None, music=music_bed,
+                     music_db=-22)
+    for p in work.glob("*"):
+        p.unlink(missing_ok=True)
+    return dest

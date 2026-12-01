@@ -20,7 +20,7 @@ services:
       - MUSE2API_PUBLIC_BASE=
       # Global cap only; the real limit is per account (MultiJobPool) and Studio.capacity()
       # (healthy accounts x jobs per account, max 16). A low value here would make the 3rd+ account idle.
-      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-16}
+      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-8}   # ~500 MB per tab: 16 would blow the 6g mem_limit
       - MUSE2API_JOBS_PER_ACCOUNT=${MUSE2API_JOBS_PER_ACCOUNT:-2}
       - MUSE2API_IMAGE_TIMEOUT=240
       - MUSE2API_VIDEO_TIMEOUT=${MUSE2API_VIDEO_TIMEOUT:-900}

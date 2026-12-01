@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import kinds
+from .characters import lock_block
 from .errors import FactoryError
 from .jsonfile import read_json, write_json
 from .jobs import JobSpec
@@ -264,9 +264,10 @@ class SampleLibrary:
 NO_COPY = ("Không chèn chữ, phụ đề hay logo; không sao chép chữ, logo hay hình mờ của video mẫu.")
 
 
-def remake_specs(lib: SampleLibrary, fid: str, sid: str, faces: list[tuple[str, ...]],
-                 instruction: str, keep_dialogue: bool, chain: bool) -> list[JobSpec]:
-    """One JobSpec per segment. faces: (name, description, face image path[, kind])."""
+def remake_specs(lib: SampleLibrary, fid: str, sid: str, people: list[tuple[str, str, tuple[str, ...]]],
+                 instruction: str, keep_dialogue: bool, chain: bool, mode: str = "") -> list[JobSpec]:
+    """One JobSpec per segment. people: characters.cast_people (name, look, face paths);
+    mode: characters.lock_mode ("mat" swaps only the faces, "nguoi" the whole person)."""
     sample = lib.sample(fid, sid)
     if sample.get("status") != "ready" or not sample.get("segments"):
         raise FactoryError("Video mẫu chưa phân tích xong")
@@ -285,19 +286,14 @@ def remake_specs(lib: SampleLibrary, fid: str, sid: str, faces: list[tuple[str, 
                      "thời lượng, ánh sáng và màu.")
         if instruction.strip():
             lines.append(f"THAY ĐỔI: {instruction.strip()}")
-        images = []
-        first = 2 if linked else 1
-        for name, desc, path, *rest in faces[:3]:
-            images.append(path)
-            kind = kinds.guess(name, desc, rest[0] if rest else "")
-            if kind != kinds.HUMAN:
-                tok = f"[图{first + len(images) - 1}]"
-                lines.append(kinds.lock_line(kind, name, tok, desc, kinds.scope_line(kind, tok)))
-                continue
-            look = f" ({desc})" if desc else ""
-            lines.append(f"KHOÁ NHÂN VẬT {name}{look}: giống hệt chủ thể trong [图{first + len(images) - 1}] "
-                         f"(cùng loài, gương mặt, màu sắc; con vật hay đồ vật thì giữ nguyên, không biến thành "
-                         f"người); không đổi mặt, kiểu tóc, tuổi.")
+        images, locks = lock_block(people, 1 if linked else 0, mode)
+        if people and mode == "mat":
+            lines.append("THAY MẶT: chỉ thay gương mặt người trong [视频1] bằng gương mặt nhân vật bị khoá dưới "
+                         "đây; giữ nguyên tóc, vóc dáng, trang phục, động tác, vị trí và biểu cảm như [视频1].")
+        elif people:
+            lines.append("THAY NGƯỜI: người trong [视频1] được thay bằng nhân vật bị khoá dưới đây; chỉ giữ "
+                         "động tác, vị trí và biểu cảm của họ, không giữ gương mặt người trong video mẫu.")
+        lines.extend(locks)
         lines.append("THOẠI: giữ nguyên lời thoại, giọng và khẩu hình như [视频1]." if keep_dialogue
                      else "THOẠI: không lặp lại lời thoại của video mẫu.")
         lines.append(NO_COPY)
