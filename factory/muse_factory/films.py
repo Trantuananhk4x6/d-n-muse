@@ -47,7 +47,7 @@ GRADES = {
     "co-trang": "màu cổ trang trầm ấm, vàng nến và đỏ son, tương phản sâu",
     "quang-cao": "màu quảng cáo cao cấp, trắng sạch, sản phẩm sáng nổi bật, phản chiếu tinh tế",
 }
-POST_DEFAULTS = {"transition": "auto", "subtitles": "burn", "title_card": True, "upscale": False,
+POST_DEFAULTS = {"transition": "auto", "subtitles": "burn", "title_card": True, "upscale": True,  # 1080p by default
                  "music": None, "music_db": -20}
 SMOOTH = ("CHUYỂN ĐỘNG: một hành động chính diễn trọn từ đầu đến cuối clip, kết ở một nhịp tự nhiên (ánh nhìn, "
           "phản ứng, đặt đồ vật xuống); máy chuyển động đều và liên tục từ khung đầu đến khung cuối.")
@@ -436,6 +436,8 @@ def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *
             lines.append(f"GIỌNG {speaker} (giống hệt mọi cảnh trong phim): {text}.")
     elif people and not for_image:
         lines.append("KHÔNG THOẠI: không ai nói trong cảnh này, chỉ có tiếng động và âm thanh môi trường.")
+    if not for_image:
+        lines.append(sound_line(scene))
     hard: list[str] = []   # strong constraints get a paragraph of their own: inline ones get ignored
     if kinds.HUMAN in present:
         hard.append(ANATOMY + ("" if (film.get("style") or "") in ("hoat-hinh-3d", "anime") else " " + REAL_SKIN))
@@ -609,6 +611,18 @@ def speaker_voice(lib: Library, film: dict, name: str, chars: dict[str, dict]) -
     own = voice_ref(lib, member) if member else None
     found = own or film_voice(lib, film, name)
     return str(found) if found else None
+
+
+_VOICES = re.compile(r"giọng|nói|tiếng người|trò chuyện|lời|hát|la hét|cười nói|thì thầm", re.I)
+
+
+def sound_line(scene: dict) -> str:
+    """Veo-style audio direction, short: the foley and room tone Muse should render with the picture.
+    Music is mixed in post; no voice cue (a second voice would break "one voice per clip")."""
+    cue = ", ".join(p.strip() for p in re.split(r"[,;]", scene.get("sound") or "")
+                    if p.strip() and not _VOICES.search(p))
+    return (f"ÂM THANH: {cue or 'âm nền tự nhiên của bối cảnh'}, tiếng động khớp hành động; "
+            "không nhạc, không giọng người ngoài lời thoại đã ghi.")
 
 
 def _people_names(film: dict, scene: dict) -> list[str]:

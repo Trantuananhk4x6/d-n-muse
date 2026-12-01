@@ -292,11 +292,17 @@ $("#composer").addEventListener("submit", async (e) => {
   btn.disabled = true;
   try {
     const res = await api("/api/quick", { prompt, aspect: state.aspect, duration: state.duration,
-                                          count: state.count, images: state.refs,
+                                          count: state.count, images: state.refs, camera: $("#camera").value,
+                                          multi: multiShot(),
                                           media: state.media.map((m) => m.id),
                                           cast: state.cast.map((c) => c.id),
                                           docs: docs.map((d) => ({ name: d.name, text: d.text })) });
     const kept = res.cast?.length ? ` Giữ mặt: ${res.cast.join(", ")}.` : "";
+    if (res.film) {   // "Nhiều cảnh": the film page shows the script being written, then the shots
+      toast(`AI đang viết ${res.scenes} cảnh rồi tự dựng thành phim.${kept}`);
+      location.hash = `#phim/${res.film}`;
+      return;
+    }
     toast((docs.length ? `Muse đang đọc tài liệu rồi lên nội dung. Video sẵn sàng sau khoảng ${(res.parts || 1) * 2 + 1} phút.`
       : res.parts ? `Muse đang chia thành ${res.parts} đoạn. Video sẵn sàng sau khoảng ${res.parts * 2} phút.`
       : res.ids.length > 1 ? `Đã gửi ${res.ids.length} bản. Mỗi bản mất khoảng 2 phút.`
@@ -304,6 +310,14 @@ $("#composer").addEventListener("submit", async (e) => {
     refreshCreate();
   } catch (err) { toast(err.message, true); }
   finally { btn.disabled = false; }
+});
+
+// "Nhiều cảnh" (Seedance-style multi-shot) only means something past one 10 s clip
+const multiShot = () => $("#multi").getAttribute("aria-pressed") === "true" && state.duration > 10;
+$("#multi").addEventListener("click", (e) => {
+  const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
+  e.currentTarget.setAttribute("aria-pressed", String(on));
+  if (on && state.duration <= 10) toast("Chọn từ 30 giây trở lên để chia thành nhiều cảnh");
 });
 
 // ---------- view: hàng loạt ----------

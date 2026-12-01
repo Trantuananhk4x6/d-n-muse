@@ -38,7 +38,7 @@ from .errors import FactoryError, Verdict, classify, vi_reason
 from .characters import (ANGLES, add_photos, analyze_character, audio_count, cast_people, clear_voice, delete_image,
                          find_cast, image_count, lock_block, lock_mode, make_angles, new_character, set_voice,
                          voice_from_clip, voice_lock)
-from . import identity, kinds, publish
+from . import camera, identity, kinds, publish
 from .faces import LOOSE
 from . import likeness, qc
 from .ads import write_ads
@@ -568,9 +568,13 @@ class Studio:
             raise FactoryError(f"Tối đa {batchlib.MAX_REFS} ảnh, video, âm thanh cho một video")
         images = tuple(_save_data_url(u, refs_dir) for u in body.get("images") or []) + media
         prompt = batchlib.to_muse_tokens(prompt)       # [Video 1] -> [视频1] etc.
+        if move := camera.line(body.get("camera")):   # composer's camera preset (Veo-style control)
+            prompt += "\n" + move
         count = max(1, min(int(body.get("count") or 1), 8))
         stamp = time.strftime("%m%d-%H%M%S")
         cast = self._cast(body.get("cast"), prompt)
+        if body.get("multi") and duration > CLIP_SECONDS:   # "Nhiều cảnh": one sentence -> a multi-shot film
+            return self._quick_film(prompt, aspect, duration, cast, source)
         long = duration > CLIP_SECONDS or bool(source)
         # later parts of a long video carry the chained frame instead of the user's media
         budget = batchlib.MAX_REFS - (max(len(images), 1) if long else len(images))
@@ -628,6 +632,20 @@ class Studio:
             meta = self._long_meta()
             meta[base] = {**meta.get(base, {}), **fields}
             write_json(self._long_path(), meta, indent=None)
+
+    SHOT_SECONDS = 7.5   # "Nhiều cảnh": one shot per this many seconds (Muse clips are 5-10 s)
+
+    def _quick_film(self, prompt: str, aspect: str, seconds: int, cast: list[dict], source: str = "") -> dict:
+        """Seedance-style multi-shot: one sentence becomes a one-episode film in Xưởng phim. The writer
+        breaks it into shots with their own camera, light and sound, the cast keeps its faces (face
+        lock), and it renders and assembles by itself (auto_render)."""
+        shots = max(2, min(MAX_SCENES, round(seconds / self.SHOT_SECONDS)))
+        words = re.sub(r"\s+", " ", prompt.split("\n")[0]).strip().split(" ")
+        title = " ".join(words[:8]) + ("…" if len(words) > 8 else "")
+        film = self.add_film({"title": title[:80], "idea": (prompt + ("\n" + source if source else ""))[:3000],
+                              "aspect": aspect, "cast": [c["id"] for c in cast], "episodes": 1, "scenes": shots,
+                              "split": "custom", "style": "dien-anh", "auto_render": True, "chain": True})
+        return {"film": film["id"], "scenes": shots, "cast": [c["name"] for c in cast]}
 
     def _quick_long(self, prompt: str, aspect: str, seconds: int, images: tuple[str, ...],
                     count: int, stamp: str, refs_dir: Path, source: str = "",

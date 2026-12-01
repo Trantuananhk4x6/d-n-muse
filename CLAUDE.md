@@ -59,6 +59,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - `campaign.py` (Quảng cáo): `FRAMES`/`PURPOSE_FRAMES` give every shot a fixed framing (no-people framings drop NV
   refs); headlines are printed by ffmpeg (`add_title`, raw kept, `retitle` on save), never drawn by Muse;
   `render_image` sends an Idempotency-Key and waits out 429/transient errors on the same task
+- Veo/Seedance-style tools: `camera.py` PRESETS (Tạo video `#camera` select -> `Studio.quick` appends a
+  "MÁY QUAY:" line); scene `sound` (writer field, foley + ambience, voice cues stripped) -> `films.sound_line`
+  "ÂM THANH:" line (no music: post ducks it); "Nhiều cảnh" (`#multi`, body `multi`, > 10 s) ->
+  `Studio._quick_film` makes a one-episode auto-render film (`SHOT_SECONDS` per shot); films default 1080p.
+  ffmpeg denoise/CAS tested on real clips: it smooths skin, so only lanczos 1080p + light unsharp is used
 - `voicematch.py`: Muse ignores [音频1] (99 Hz voice came back 123-162 Hz); `films.produce_episode` pitch-shifts
   each line to its speaker's reference (`films._voice_target` = `speaker_voice`, pilot clip skipped) with
   rubberband formant=preserved when > `TOLERANCE` off; pitch cached in `<clip>.pitch`, output `clips/giong/`.

@@ -55,6 +55,24 @@ class FilmTest(unittest.TestCase):
     def scene(self, film: dict, n: int) -> dict:
         return film["episodes"][0]["scenes"][n]
 
+    # ---- Veo-style audio: each clip names its foley and room tone, never extra voices or music
+    def test_scene_sound_becomes_a_short_audio_line_without_voices(self) -> None:
+        film = self.film(chain=False)
+        eps = [clean_episode({"title": "Kho", "scenes": [
+            {"shot": "Lan đặt thùng xuống", "characters": ["Lan"], "speaker": "Lan", "dialogue": "Xong rồi",
+             "sound": "thùng carton đặt xuống bịch, tiếng người nói chuyện xa, xe nâng rì rì"},
+            {"shot": "Minh đi qua kho", "characters": ["Minh"]}]}, {"lan": "Lan", "minh": "Minh"}, 1)]
+        film = self.lib.update_film(film["id"], episodes=eps)
+        self.assertEqual(eps[0]["scenes"][0]["sound"][:24], "thùng carton đặt xuống b")
+        talk, quiet = (s.prompt for s in films.scene_specs(self.lib, film))
+        self.assertIn("ÂM THANH: thùng carton đặt xuống bịch, xe nâng rì rì, tiếng động khớp hành động", talk)
+        self.assertNotIn("nói chuyện", talk)                      # a second voice would break "one voice"
+        self.assertIn("ÂM THANH: âm nền tự nhiên của bối cảnh", quiet)
+        self.assertIn("không nhạc", quiet)                       # music is mixed in post
+        stills = films.shot_prompt(self.lib, film, eps[0]["scenes"][1], films.cast_map(self.lib, film),
+                                   keyframe=None, chain=False, for_image=True)[0]
+        self.assertNotIn("ÂM THANH", stills)                     # pictures have no sound
+
     # ---- face lock: new shots with people start from a checked still
     def test_keyframe_todo_picks_unrendered_new_shots_with_people(self) -> None:
         film = films.ensure_scene_ids(self.lib, self.film(chain=True))

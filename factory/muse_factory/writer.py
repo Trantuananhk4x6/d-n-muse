@@ -111,6 +111,9 @@ SCENE_FIELDS = """Mỗi cảnh là JSON với các khoá:
 "characters": tên nhân vật xuất hiện (tối đa 3, chỉ dùng tên trong danh sách),
 "speaker": ai nói (tên nhân vật hoặc vai phụ như "Ông chủ"), "" nếu không thoại,
 "dialogue": câu thoại tiếng Việt, "" nếu không thoại,
+"sound": âm thanh nghe được trong cảnh như phim thật: tiếng động khớp từng hành động và âm nền của bối cảnh
+  (ví dụ "bước giày trên sàn bê tông, thùng carton đặt xuống bịch, xe nâng rì rì phía xa"); không ghi nhạc,
+  không ghi tiếng người nói,
 "link": cảnh này nối với cảnh trước thế nào: một trong [{links}] + chi tiết ngắn
   (ví dụ "nhìn theo ánh mắt: Lan nhìn xuống chiếc nhẫn trên bàn"); cảnh đầu tập ghi "mở đầu",
 "end_state": khung cuối của cảnh, mỗi người: ai + bên trái/phải khung hình + tư thế + hướng nhìn + tay nào cầm gì
@@ -238,6 +241,7 @@ def clean_scene(item: dict, cast_names: dict[str, str]) -> dict | None:
         "lens": _pick(item.get("lens"), LENSES, ""),
         "light": str(item.get("light") or "").strip()[:200],
         "mood": str(item.get("mood") or "").strip()[:60],
+        "sound": str(item.get("sound") or "").strip()[:200],   # foley + ambience Muse should render
         "link": str(item.get("link") or "").strip()[:120],  # how this shot joins the previous one
         "end_state": str(item.get("end_state") or "").strip()[:150],  # last frame: the next shot starts here
         "characters": names,
