@@ -1,0 +1,728 @@
+"""Film production: film records, shot prompts (modules + face/voice locks), storyboard
+keyframes, takes, and post-production of finished episodes and the full film."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+from pathlib import Path
+from typing import Callable
+
+from . import identity
+from .characters import face_refs, voice_ref
+from .client import ApiError, MuseClient, reference_for_api
+from .errors import FactoryError
+from .jobs import ASPECTS, JobSpec
+from .library import Library, new_id
+from .media import assemble, concat_files, finish_video, write_srt
+from .samples import SampleLibrary
+from .store import DONE, JobRow
+from .writer import GENRES, save_episodes
+
+MAX_EPISODES = 60
+MAX_SCENES = 30
+SCENES_PER_EPISODE = 12   # 12 x 10 s = 2-minute episodes
+FULL_FILM = "tron-bo"
+MAX_TAKES = 4
+
+STYLES = {
+    "dien-anh": "Điện ảnh chân thực, ánh sáng tự nhiên, độ sâu trường ảnh nông, màu phim ấm",
+    "phim-ngan-doc": "Phim ngắn dọc kiểu drama mạng xã hội, cận mặt nhiều, cảm xúc rõ, nhịp nhanh",
+    "hoat-hinh-3d": "Hoạt hình 3D phong cách Pixar, màu tươi, ánh sáng mềm",
+    "anime": "Anime Nhật, nét vẽ sạch, màu tươi sáng, bố cục điện ảnh",
+    "co-trang": "Cổ trang Á Đông, trang phục truyền thống, ánh nến, khung cảnh cung đình",
+    "quang-cao": "Quảng cáo thương mại cao cấp, studio sạch, ánh sáng hoàn hảo",
+}
+# one colour grade per film keeps every clip looking like the same movie
+GRADES = {
+    "dien-anh": "màu điện ảnh teal-orange nhẹ, tương phản mềm, da người ấm tự nhiên, hạt phim nhẹ",
+    "phim-ngan-doc": "màu tươi sáng sạch, da người hồng hào, tương phản vừa, độ nét cao",
+    "hoat-hinh-3d": "màu hoạt hình 3D tươi, ánh sáng mềm, bóng đổ dịu",
+    "anime": "màu anime sáng, viền rõ, bầu trời xanh trong",
+    "co-trang": "màu cổ trang trầm ấm, vàng nến và đỏ son, tương phản sâu",
+    "quang-cao": "màu quảng cáo cao cấp, trắng sạch, sản phẩm sáng nổi bật, phản chiếu tinh tế",
+}
+POST_DEFAULTS = {"transition": "auto", "subtitles": "burn", "title_card": True, "upscale": False,
+                 "music": None, "music_db": -20}
+SMOOTH = ("CHUYỂN ĐỘNG: hành động chính diễn ra trọn vẹn trong clip, thấy rõ lúc bắt đầu và lúc kết thúc, kết ở "
+          "một nhịp tự nhiên (một ánh nhìn, một phản ứng, đặt đồ vật xuống); máy quay chuyển động đều từ khung đầu "
+          "đến khung cuối, không khởi động chậm, không khựng, không đứng hình.")
+ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân, mỗi bàn tay 5 ngón; không thừa hay thiếu tay chân, "
+           "không dính hay xuyên vào người khác; tay cầm đồ vật tự nhiên. Quần áo là vải thật: chất liệu rõ (cotton, "
+           "len, jean, lụa...), có nếp nhăn, đường may, rủ theo trọng lực, vừa người và chuyển động theo cơ thể.")
+REAL_SKIN = "Người thật: da có lỗ chân lông và khuyết điểm nhỏ, tóc từng sợi, không bóng nhựa, không làm mịn kiểu AI."
+MAX_REFS = 10         # muse2api accepts at most 10 reference files per job (images + audio + video)
+MAX_CHAIN = 4         # after this many chained shots, re-anchor faces on the character photos
+EDIT_VERSION = 2      # bump when the editing recipe changes so finished episodes re-assemble
+NO_TEXT = "RÀNG BUỘC: không chèn chữ, phụ đề hay logo lên hình; không đổi mặt nhân vật."
+NO_TEXT_AD = ("RÀNG BUỘC: không chèn chữ hay phụ đề lên hình (chữ in sẵn trên bao bì sản phẩm giữ nguyên); "
+              "không đổi mặt nhân vật; không làm méo sản phẩm.")
+# facial micro-expressions for close shots: mood keywords -> three concrete, drawable expressions
+EXPRESSIONS: dict[str, tuple[tuple[str, ...], tuple[str, str, str]]] = {
+    "vui": (("vui", "hạnh phúc", "phấn khởi", "hào hứng"),
+            ("khoé mắt nheo lại, má nâng lên khi cười", "môi mím cười rồi bật cười thành tiếng",
+             "mắt sáng lên, lông mày nhướn nhẹ")),
+    "buồn": (("buồn", "đau lòng", "đau đớn", "tuyệt vọng", "cô đơn", "chia ly"),
+             ("khoé môi trễ xuống, cằm khẽ run", "mắt đỏ hoe, ngân ngấn nước nhưng chưa rơi",
+              "ánh mắt cụp xuống, hít một hơi nặng nề")),
+    "giận": (("giận", "tức", "phẫn nộ", "căm"),
+             ("hàm nghiến chặt, cơ má giật nhẹ", "lông mày chau sát, cánh mũi phập phồng",
+              "mắt nheo lại, nhìn chằm chằm không chớp")),
+    "sợ": (("sợ", "hoảng", "kinh hãi", "rùng rợn"),
+           ("mắt mở to, đồng tử co lại, hơi thở gấp", "môi hé run, nuốt khan",
+            "đầu lùi nhẹ ra sau, mắt đảo nhanh")),
+    "ngạc nhiên": (("ngạc nhiên", "bất ngờ", "sững sờ", "sốc", "choáng"),
+                   ("lông mày nhướn cao, miệng hé mở", "chớp mắt hai lần liên tiếp, người khựng lại",
+                    "mắt mở to rồi nheo lại dò xét")),
+    "xấu hổ": (("xấu hổ", "ngượng", "bẽ mặt", "thẹn"),
+               ("má ửng đỏ, ánh mắt lảng sang bên", "cúi mặt, cắn nhẹ môi dưới",
+                "cười gượng, đưa tay vén tóc")),
+    "ghen": (("ghen", "đố kỵ"),
+             ("liếc xéo, khoé môi nhếch lệch", "mím chặt môi, ánh mắt bám theo người kia",
+              "cười nhạt, mắt không cười")),
+    "hối hận": (("hối hận", "ân hận", "day dứt", "có lỗi"),
+                ("nhắm mắt, nhíu mày, thở dài", "ánh mắt nhìn xa xăm, môi mấp máy không thành lời",
+                 "đưa tay che miệng, mắt rưng rưng")),
+    "quyết tâm": (("quyết tâm", "kiên định", "quyết liệt", "báo thù"),
+                  ("cằm nâng nhẹ, ánh mắt nhìn thẳng không chớp", "hít sâu, môi mím thành một đường",
+                   "lông mày hạ thấp, ánh mắt sắc lại")),
+    "yêu thương": (("yêu thương", "trìu mến", "ngọt ngào", "lãng mạn", "ấm áp"),
+                   ("ánh mắt dịu lại, nụ cười mỉm ở khoé môi", "nhìn người kia lâu, chớp mắt chậm",
+                    "nghiêng đầu nhẹ, mắt cười")),
+    "lo lắng": (("lo lắng", "bồn chồn", "căng thẳng", "hồi hộp"),
+                ("nhíu mày, cắn môi dưới", "mắt đảo qua lại, nuốt khan",
+                 "khẽ chau mày, ngón tay bấu vào nhau")),
+    "nhẹ nhõm": (("nhẹ nhõm", "an tâm", "thở phào"),
+                 ("vai buông lỏng, thở ra một hơi dài", "nhắm mắt một nhịp rồi mỉm cười",
+                  "nét mặt giãn ra, lông mày hạ xuống")),
+}
+
+
+def expression(scene: dict) -> str:
+    """One micro-expression for a close shot whose mood names an emotion; picked from the
+    scene id so the prompt (and its spec_hash) stays the same on every run."""
+    size = (scene.get("size") or "").lower()
+    if not ("cận" in size or "đặc tả" in size) or "đồ vật" in size:
+        return ""
+    mood = (scene.get("mood") or "").lower()
+    hits = [(m.start(), faces) for words, faces in EXPRESSIONS.values() for w in words
+            if (m := re.search(rf"(?<!\w){re.escape(w)}(?!\w)", mood))]
+    if not hits:
+        return ""
+    faces = min(hits, key=lambda h: h[0])[1]
+    seed = str(scene.get("id") or scene.get("shot") or "")
+    return faces[int(hashlib.sha256(seed.encode()).hexdigest(), 16) % len(faces)]
+
+
+SCENE_SECONDS = 9.7       # a 10 s clip after frozen-frame trims and the 0.3 s cross-dissolve
+MB_PER_SCENE = 5          # Muse 720p clip on disk (normalised copy + finals roughly double it)
+FREE_RENDERS_PER_WEEK = 35
+
+
+def plan_length(minutes: float, episode_minutes: float = 2.0) -> tuple[int, int]:
+    """Target film length + wanted episode length -> (episodes, scenes per episode).
+    Every scene is one ~10 s Muse clip. Episodes are balanced (no tiny last episode);
+    past 60 episodes they grow instead (max 30 scenes = 5 min each, so 5 h in total)."""
+    total = min(MAX_EPISODES * MAX_SCENES, max(2, round(float(minutes) * 6)))
+    per = min(MAX_SCENES, max(2, round(float(episode_minutes) * 6)))
+    if total <= per:
+        return 1, total
+    episodes = min(MAX_EPISODES, math.ceil(total / per))
+    return episodes, min(MAX_SCENES, math.ceil(total / episodes))
+
+
+def scene_counts(total: int, episodes: int) -> list[int]:
+    """Spread exactly `total` scenes over the episodes: 78 over 7 -> [12, 11, 11, 11, 11, 11, 11]."""
+    episodes = max(1, episodes)
+    base, extra = divmod(max(total, episodes), episodes)
+    return [base + (1 if i < extra else 0) for i in range(episodes)]
+
+
+def episode_target(film: dict, ep: int) -> int:
+    counts = film.get("scene_counts") or []
+    return int(counts[ep - 1]) if 0 < ep <= len(counts) else int(film["scenes_per_episode"])
+
+
+def film_plan(film: dict) -> dict:
+    """What a film costs: clips to render, screen time, disk, Muse quota (Free plan)."""
+    written = sum(len(e["scenes"]) for e in film.get("episodes") or [])
+    takes = sum(len(s.get("takes") or []) for e in film.get("episodes") or [] for s in e["scenes"])
+    scenes = written or sum(film.get("scene_counts") or []) or film["episodes_planned"] * film["scenes_per_episode"]
+    renders = scenes + takes
+    return {"scenes": scenes, "renders": renders, "episodes": len(film.get("episodes") or []) or film["episodes_planned"],
+            "minutes": round(scenes * SCENE_SECONDS / 60, 1), "disk_mb": renders * MB_PER_SCENE * 2,
+            "free_weeks": math.ceil(renders / FREE_RENDERS_PER_WEEK), "written": bool(written)}
+
+
+def _clamp(value: object, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def new_film(lib: Library, body: dict) -> dict:
+    title = str(body.get("title") or "").strip()
+    if not title:
+        raise FactoryError("Phim cần có tên")
+    aspect = str(body.get("aspect") or "9:16")
+    if aspect not in ASPECTS:
+        raise FactoryError("Khung hình không hợp lệ")
+    cast = [c for c in (body.get("cast") or []) if isinstance(c, str)]
+    for cid in cast:
+        lib.character(cid)  # raises LookupError if missing
+    style_key = str(body.get("style") or "dien-anh")
+    episodes, scenes = body.get("episodes"), body.get("scenes")
+    split = str(body.get("split") or ("custom" if not body.get("minutes") else "auto"))
+    episode_minutes = body.get("episode_minutes") or {"ep1": 1, "ep2": 2, "ep3": 3, "ep5": 5}.get(split, 2)
+    counts: list[int] = []
+    total = 0
+    if body.get("minutes") and split != "custom":
+        try:
+            episodes, scenes = plan_length(float(body["minutes"]), float(episode_minutes))
+            total = min(MAX_EPISODES * MAX_SCENES, max(2, round(float(body["minutes"]) * 6)))
+        except (TypeError, ValueError):
+            raise FactoryError("Thời lượng không hợp lệ") from None
+        counts = scene_counts(total, episodes)
+    genre = str(body.get("genre") or "")
+    brief = None
+    if body.get("kind") == "ad":
+        from .ads import clean_brief, scenes_for
+        brief = clean_brief(body.get("ad") or body)
+        episodes, scenes, counts, total = brief["variants"], scenes_for(brief["seconds"]), [], 0
+        style_key, split = str(body.get("style") or "quang-cao"), "custom"
+        # 1:1 is common for feed ads; films only allow 9:16 / 16:9 in the form but the API accepts all
+    return lib.save_film({
+        "id": new_id(), "title": title[:80], "idea": str(body.get("idea") or "").strip()[:3000],
+        "genre": genre if genre in GENRES else "",
+        "style": style_key if style_key in STYLES else "dien-anh",
+        "style_note": str(body.get("style_note") or "").strip()[:300],
+        "aspect": aspect,
+        "episodes_planned": _clamp(episodes, 1, MAX_EPISODES, 1),
+        "scenes_per_episode": _clamp(scenes, 2, MAX_SCENES, 6),
+        "scene_counts": counts, "episode_minutes": float(episode_minutes),
+        "split": split if split in ("auto", "ep1", "ep2", "ep3", "ep5", "custom") else "auto",
+        "target_scenes": total or None,
+        "cast": cast, "chain": bool(body.get("chain", True)),
+        "sample_folder": str(body.get("sample_folder") or "") or None,
+        # scene k copies shot k of the sample folder (camera, framing, motion, timing)
+        "follow_samples": bool(body.get("follow_samples")) and bool(body.get("sample_folder")),
+        "auto_render": bool(body.get("auto_render", True)),   # start rendering when the script is done
+        "post": dict(POST_DEFAULTS, title_card=False, cta_card=True) if brief else dict(POST_DEFAULTS),
+        "kind": "ad" if brief else "film", "ad": brief,
+        "script_status": "idle", "script_error": None, "script_step": "", "episodes": [],
+        "keyframe_status": "", "created": time.time(),
+    })
+
+
+def style_text(film: dict) -> str:
+    base = STYLES.get(film.get("style") or "", STYLES["dien-anh"])
+    return f"{base}. {film['style_note']}" if film.get("style_note") else base
+
+
+def ensure_scene_ids(lib: Library, film: dict) -> dict:
+    """Older films had positional scenes; give every scene a stable id once."""
+    if all(s.get("id") for e in film.get("episodes") or [] for s in e["scenes"]):
+        return film
+    from .writer import scene_id
+    with lib.lock:  # only add ids: never touch script_status / episodes_planned here
+        fresh = lib.film(film["id"])
+        for ep in fresh.get("episodes") or []:
+            for scene in ep["scenes"]:
+                scene.setdefault("id", scene_id())
+                if not scene["id"]:
+                    scene["id"] = scene_id()
+        return lib.save_film(fresh)
+
+
+def find_scene(film: dict, sid: str) -> tuple[int, int, dict]:
+    for e, ep in enumerate(film.get("episodes") or []):
+        for s, scene in enumerate(ep["scenes"]):
+            if scene.get("id") == sid:
+                return e, s, scene
+    raise LookupError(sid)
+
+
+def base_job(e_no: int, scene: dict) -> str:
+    return f"t{e_no:02d}-{scene['id']}"
+
+
+# ---- shot prompt -------------------------------------------------------------------
+def shot_prompt(lib: Library, film: dict, scene: dict, chars: dict[str, dict], *, keyframe: Path | None,
+                chain: bool, style_note: str = "", style_clip: str | None = None,
+                for_image: bool = False, follow: bool = False, prev: dict | None = None) -> tuple[str, list[str]]:
+    """Modular prompt (style / location / action / camera / mood / locks) and its references,
+    hard constraints in a last paragraph of their own. Image tokens: [图1] is the keyframe or the
+    previous scene's last frame (runner inserts it), then faces; [音频1] the speaker's voice;
+    [视频1] a style sample. With a start image, CẢNH describes only the motion from it."""
+    images: list[str] = []
+    lines = [f"PHONG CÁCH: {style_text(film)}." + (f" {style_note}" if style_note else "")]
+    offset = 0  # image tokens already reserved before the faces
+    if keyframe and not for_image:
+        images.append(str(keyframe))
+        lines.append("KHUNG MỞ ĐẦU: [图1] là khung hình đầu tiên đã duyệt; giữ nguyên người và cảnh trong đó, "
+                     "chỉ thêm chuyển động.")
+        offset = 1
+    elif chain and not for_image:
+        end = (prev or {}).get("end_state") or ""
+        lines.append("⟦LIỀN MẠCH: [图1] là khung hình cuối của cảnh trước. Khung đầu tiên trùng khớp [图1] (góc máy, "
+                     "cỡ cảnh, ống kính, vị trí nhân vật, ánh sáng, màu); máy tiếp tục chuyển động đang dở cùng tốc "
+                     "độ, như một cú máy liền không cắt." + (f" Bắt đầu đúng từ trạng thái cuối cảnh trước: {end}."
+                                                             if end else "") + "⟧")
+        offset = 1  # the runner inserts that frame in front of the faces
+    if scene.get("location"):
+        lines.append(f"BỐI CẢNH: {scene['location']}.")
+    motion = "Từ khoảnh khắc trong [图1], chuyển động bắt đầu: "   # I2V: describe only what the frame lacks
+    shot = scene["shot"].rstrip()
+    shot += "" if shot.endswith((".", "!", "?", "…")) else "."   # never run into the next label
+    if keyframe and not for_image:
+        lines.append(f"CẢNH: {motion}{shot}")
+    elif chain and not for_image:
+        lines.append(f"CẢNH: ⟦{motion}⟧{shot}")    # plain "CẢNH: shot" when the frame is missing
+    else:
+        lines.append(f"CẢNH: {shot}")
+    camera = f"MÁY QUAY (đạo diễn hình ảnh chuyên nghiệp): {scene.get('size') or 'trung cảnh'}"
+    if scene.get("lens"):
+        camera += f", ống kính {scene['lens']}"
+    camera += f", {scene.get('camera') or 'máy tĩnh'}"
+    if scene.get("camera_note"):
+        camera += f" ({scene['camera_note']})"
+    lines.append(camera + ". Chuyển động máy mượt như dolly/gimbal điện ảnh, có lý do, không rung giật, "
+                 "lấy nét chuẩn vào nhân vật chính, bố cục một phần ba, có tiền cảnh tạo chiều sâu.")
+    if scene.get("light"):
+        lines.append(f"ÁNH SÁNG: {scene['light']}.")
+    lines.append(f"MÀU PHIM (giữ giống mọi cảnh): {film.get('grade') or GRADES.get(film.get('style') or '', GRADES['dien-anh'])}.")
+    if scene.get("mood"):
+        lines.append(f"KHÔNG KHÍ: {scene['mood']}.")
+    ident = film.get("identity") or {}
+    by_id = {c["id"]: c for c in chars.values()}
+    if ident.get("characters"):
+        people = identity.scene_people(ident, scene)
+    else:  # films without an identity bible: cast members listed on the scene
+        people = [{"name": n, "cid": chars[n]["id"], "look": chars[n].get("description") or ""}
+                  for n in scene.get("characters") or [] if n in chars]
+    place = identity.scene_location(ident, scene)
+    # faces get what the reference budget leaves after the frame, location, product, voice and style clip
+    avail = MAX_REFS - offset - (1 if place else 0) - (2 if film.get("kind") == "ad" else 0) - (
+        1 if scene.get("dialogue") and not for_image else 0) - (1 if style_clip and not for_image else 0)
+    per_char = max(1, min(3, avail // max(1, len(people))))
+    faces = 0
+    for person in people:
+        member = by_id.get(person.get("cid") or "")
+        refs = (face_refs(lib, member, per_char, scene.get("size") or "") if member
+                else identity.ref_paths(lib, film, person, "c"))[:max(0, avail - faces)]
+        look = person.get("look") or (member.get("description") if member else "") or ""
+        outfit = f" Ngoại hình và trang phục cố định: {look}." if look else ""
+        if refs:
+            tokens = "".join(f"[图{offset + faces + k + 1}]" for k in range(len(refs)))
+            faces += len(refs)
+            images.extend(refs)
+            # reference scope: the photo gives the person; a written look overrides the photo's clothes
+            scope = (f" Từ {tokens} chỉ lấy mặt, tóc, da, vóc dáng; quần áo theo mô tả trên, không theo quần áo "
+                     f"hay nền trong ảnh." if look else
+                     f" Từ {tokens} lấy mặt, tóc, da, vóc dáng và giữ quần áo như trong ảnh; bỏ qua nền ảnh.")
+            lines.append(f"KHOÁ NHÂN VẬT {person['name']}: giống hệt chủ thể trong {tokens}, là cùng một người/con vật "
+                         f"(cùng loài, khung mặt, mắt, mũi, miệng, lông mày, cằm, nốt ruồi, kiểu tóc/lông, màu da, "
+                         f"tuổi, vóc dáng; không làm đẹp, không trẻ hoá, không đổi dân tộc; con vật hay đồ vật thì "
+                         f"giữ nguyên, không biến thành người).{outfit}{scope} Giữ nguyên suốt bối cảnh.")
+        elif look:
+            lines.append(f"NHÂN VẬT {person['name']}:{outfit} Giữ đúng như vậy ở mọi cảnh.")
+    face = expression(scene) if people else ""
+    if face:
+        lines.append(f"BIỂU CẢM: {face}.")
+    if faces and chain and not keyframe and not for_image:
+        lines.append("⟦Gương mặt luôn lấy theo ảnh KHOÁ NHÂN VẬT, kể cả khi mặt trong [图1] hơi khác.⟧")
+    if place:
+        refs = identity.ref_paths(lib, film, place, "l")
+        token = f"[图{offset + faces + 1}]" if refs else ""
+        images.extend(refs)
+        lines.append(f"BỐI CẢNH CỐ ĐỊNH {place['name']}: {place.get('look') or ''}"
+                     + (f" Giống hệt ảnh {token}: cùng bố trí, đồ vật, màu tường, ánh sáng." if token else "")
+                     + " Không thay đổi cách bày trí giữa các cảnh.")
+    if film.get("kind") == "ad":
+        from .ads import product_lines
+        ad_lines, ad_refs = product_lines(lib, film, scene, offset + faces + (1 if place and refs else 0) + 1)
+        lines.extend(ad_lines)
+        images.extend(ad_refs)
+        if scene.get("beat"):
+            lines.append(f"NHỊP QUẢNG CÁO: {scene['beat'].upper()}"
+                         + (" — 3 giây đầu phải giữ chân người xem ngay lập tức." if scene["beat"] == "hook" else "")
+                         + (" — kết thúc dứt khoát, sản phẩm rõ nét ở trung tâm khung." if scene["beat"] == "cta" else ""))
+    audio: list[str] = []
+    speaker = scene.get("speaker") or ""
+    if scene.get("dialogue") and speaker and not for_image:
+        lines.append(f'THOẠI CHÍNH XÁC (tiếng Việt): {speaker} nói "{scene["dialogue"]}". '
+                     "Khẩu hình khớp lời, chỉ người này nói.")
+        char = chars.get(speaker)
+        voice = voice_ref(lib, char) if char else None
+        if voice:
+            audio.append(voice)
+            lines.append(f"KHOÁ GIỌNG {speaker}: giọng giống hệt giọng trong [音频1] (âm sắc, cao độ, tốc độ, "
+                         "vùng miền)" + (f"; {char['voice_desc']}" if char.get("voice_desc") else "") + ".")
+        elif char and char.get("voice_desc"):
+            lines.append(f"GIỌNG {speaker}: {char['voice_desc']}.")
+    hard: list[str] = []   # strong constraints get a paragraph of their own: inline ones get ignored
+    if people:
+        hard.append(ANATOMY + ("" if (film.get("style") or "") in ("hoat-hinh-3d", "anime") else " " + REAL_SKIN))
+    if not for_image:
+        if scene.get("link"):
+            lines.append(f"NỐI VỚI CẢNH TRƯỚC: {scene['link']}.")
+        if scene.get("end_state"):
+            lines.append(f"KẾT THÚC Ở: {scene['end_state']}.")
+        lines.append("LIỀN MẠCH: giữ trục 180 độ và vị trí trái/phải của nhân vật như cảnh trước.")
+        lines.append(SMOOTH)
+    videos: list[str] = []
+    if style_clip and not for_image:
+        videos.append(style_clip)
+        if follow:
+            lines.append("LÀM THEO CẢNH MẪU [视频1]: quay giống [视频1] về góc máy, cỡ cảnh, chuyển động máy, bố cục, "
+                         "nhịp và cách người chuyển động; nếu khác mô tả máy quay ở trên thì theo [视频1]. Người là "
+                         "nhân vật đã khoá, nội dung theo kịch bản; không sao chép mặt người, chữ hay logo trong mẫu.")
+        else:
+            lines.append("MẪU PHONG CÁCH: [视频1] chỉ để học ánh sáng, màu, góc máy, nhịp; không sao chép người, "
+                         "nội dung hay chữ trong đó.")
+    hard.append(NO_TEXT_AD if film.get("kind") == "ad" else NO_TEXT)
+    return " ".join(lines) + "\n\n" + " ".join(hard), images + audio + videos
+
+
+def _style_refs(samples: SampleLibrary | None, film: dict) -> tuple[str, list[str]]:
+    if not (samples and film.get("sample_folder")):
+        return "", []
+    try:
+        return samples.style_text(film["sample_folder"]), samples.style_segments(film["sample_folder"])
+    except LookupError:
+        return "", []
+
+
+def cast_map(lib: Library, film: dict) -> dict[str, dict]:
+    return {c["name"]: c for c in (lib.character(cid) for cid in film["cast"] if lib.char_dir(cid).exists())}
+
+
+def keyframe_path(lib: Library, film: dict, scene: dict) -> Path | None:
+    if not scene.get("keyframe"):
+        return None
+    path = lib.film_dir(film["id"]) / "keyframes" / scene["keyframe"]
+    return path if path.is_file() else None
+
+
+def same_place(film: dict, a: dict | None, b: dict) -> bool:
+    """Do two consecutive scenes happen in the same location? Continuing from the last frame
+    of a scene in another place drags the wrong set into the shot, so only chain inside one
+    location. Unknown locations on both sides count as the same (old behaviour)."""
+    if a is None:
+        return False
+    ident = film.get("identity") or {}
+    la, lb = identity.scene_location(ident, a), identity.scene_location(ident, b)
+    if la or lb:
+        return la is lb
+    head = lambda s: (s.get("location") or "").split(",")[0].strip().lower()  # noqa: E731
+    return head(a) == head(b)
+
+
+def _has_people(film: dict, scene: dict) -> bool:
+    ident = film.get("identity") or {}
+    return bool(identity.scene_people(ident, scene) if ident.get("characters") else scene.get("characters"))
+
+
+def chain_flags(lib: Library, film: dict, scenes: list[dict]) -> list[bool]:
+    """Which scenes continue from the previous scene's last frame: same location, no approved
+    keyframe, film chaining on. Faces drift a little with every hand-over, so after MAX_CHAIN
+    chained shots with people the next one starts fresh from the character photos."""
+    flags: list[bool] = []
+    run, prev = 0, None
+    for scene in scenes:
+        chain = (bool(film.get("chain")) and keyframe_path(lib, film, scene) is None
+                 and same_place(film, prev, scene))
+        if chain and run >= MAX_CHAIN and _has_people(film, scene):
+            chain = False
+        run = run + 1 if chain else 0
+        flags.append(chain)
+        prev = scene
+    return flags
+
+
+def join_plan(lib: Library, film: dict, scenes: list[dict]) -> tuple[list[str], list[str]]:
+    """How an editor joins the shots: 'seamless' for a chained continuation (one unbroken
+    take), 'cut' for a new angle in the same place, 'scene' when the place changes. Plus a
+    colour-match group per shot (its location)."""
+    flags = chain_flags(lib, film, scenes)
+    ident = film.get("identity") or {}
+
+    def place(s: dict) -> str:
+        found = identity.scene_location(ident, s)
+        return (found["name"] if found else (s.get("location") or "").split(",")[0]).strip().lower()
+
+    joins = ["seamless" if flags[i] else "cut" if same_place(film, scenes[i - 1], scenes[i]) else "scene"
+             for i in range(1, len(scenes))]
+    return joins, [place(s) for s in scenes]
+
+
+def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) -> list[JobSpec]:
+    """One JobSpec per scene (group = episode), plus extra takes (no group). With chaining,
+    a scene waits for the previous one and starts from its last frame, unless it has an
+    approved keyframe or moves to another location (then it starts from that location's
+    reference image and can render in parallel)."""
+    chars = cast_map(lib, film)
+    style_note, style_clips = _style_refs(samples, film)
+    follow: list[tuple[str, float]] = []
+    if film.get("follow_samples") and samples and film.get("sample_folder"):
+        try:
+            follow = samples.follow_segments(film["sample_folder"])
+        except LookupError:
+            follow = []
+    specs: list[JobSpec] = []
+    k = 0  # scene number across the whole film: scene k follows sample shot k
+    for e_no, episode in enumerate(film.get("episodes") or [], start=1):
+        prev, prev_scene = "", None
+        flags = chain_flags(lib, film, episode["scenes"])
+        for s_no, scene in enumerate(episode["scenes"], start=1):
+            job = base_job(e_no, scene)
+            keyframe = keyframe_path(lib, film, scene)
+            chain = flags[s_no - 1]
+            duration = int(scene.get("duration") or 10)
+            if follow:
+                clip, seconds = follow[k % len(follow)]
+                duration = max(4, min(10, round(seconds)))   # the sample shot sets the timing
+            else:
+                clip = style_clips[(e_no * 31 + s_no) % len(style_clips)] if style_clips else None
+            k += 1
+            prompt, refs = shot_prompt(lib, film, scene, chars, keyframe=keyframe, chain=chain,
+                                       style_note=style_note, style_clip=clip, follow=bool(follow), prev=prev_scene)
+            common = dict(aspect=film["aspect"], duration=duration, images=tuple(refs),
+                          after=prev if chain else "", chain=chain)
+            specs.append(JobSpec(job_id=job, prompt=prompt, group=f"tap{e_no:02d}", order=s_no, **common))
+            body, sep, rules = prompt.rpartition("
+
+")   # take note before the hard-constraints paragraph
+            for k, take in enumerate(scene.get("takes") or [], start=2):
+                note = f" PHIÊN BẢN {k}: cùng nội dung, diễn xuất và góc máy khác một chút."
+                specs.append(JobSpec(job_id=take, order=s_no, group="",
+                                     prompt=(body + note + sep + rules) if sep else prompt + note, **common))
+            prev, prev_scene = job, scene
+    if not specs:
+        raise FactoryError("Phim chưa có cảnh nào. Viết kịch bản trước.")
+    return specs
+
+
+def add_take(lib: Library, fid: str, sid: str) -> str:
+    with lib.lock:
+        film = lib.film(fid)
+        e, s, scene = find_scene(film, sid)
+        takes = list(scene.get("takes") or [])
+        if len(takes) >= MAX_TAKES - 1:
+            raise FactoryError(f"Tối đa {MAX_TAKES} bản cho một cảnh")
+        job = f"{base_job(e + 1, scene)}-b{len(takes) + 2}"
+        film["episodes"][e]["scenes"][s]["takes"] = takes + [job]
+        lib.save_film(film)
+    return job
+
+
+def drop_take(lib: Library, fid: str, sid: str, job: str) -> dict:
+    with lib.lock:
+        film = lib.film(fid)
+        e, s, scene = find_scene(film, sid)
+        if job not in (scene.get("takes") or []):
+            raise LookupError(job)
+        scene["takes"] = [t for t in scene["takes"] if t != job]
+        if scene.get("pick") == job:
+            scene["pick"] = None
+        film["episodes"][e]["scenes"][s] = scene
+        return lib.save_film(film)
+
+
+def pick_take(lib: Library, fid: str, sid: str, job: str | None) -> dict:
+    with lib.lock:
+        film = lib.film(fid)
+        e, s, scene = find_scene(film, sid)
+        if job and job != base_job(e + 1, scene) and job not in (scene.get("takes") or []):
+            raise LookupError(job)
+        film["episodes"][e]["scenes"][s]["pick"] = job if job and job != base_job(e + 1, scene) else None
+        return lib.save_film(film)
+
+
+# ---- storyboard keyframes ("vẽ phân cảnh trước") -----------------------------------
+KEYFRAME_PROMPT = "Ảnh tĩnh điện ảnh: khung hình mở đầu của một cảnh phim, ảnh thật sắc nét, khung {aspect}. {body}"
+
+
+def make_keyframes(lib: Library, client: MuseClient, fid: str, scene_ids: list[str] | None = None,
+                   should_stop: Callable[[], bool] = lambda: False, poll: Callable[[float], object] = time.sleep,
+                   timeout: float = 600) -> dict:
+    """Draw a first frame for each scene with Muse images (cheap), so the editor can approve
+    the look before spending video renders. An approved keyframe becomes [图1] of the shot."""
+    from .characters import _wait_image
+    film = ensure_scene_ids(lib, lib.film(fid))
+    chars = cast_map(lib, film)
+    todo = [(e, s) for e, ep in enumerate(film["episodes"]) for s, sc in enumerate(ep["scenes"])
+            if (scene_ids is None and not sc.get("keyframe")) or (scene_ids and sc["id"] in scene_ids)]
+    folder = lib.film_dir(fid) / "keyframes"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        for n, (e, s) in enumerate(todo, start=1):
+            if should_stop():
+                break
+            lib.update_film(fid, keyframe_status=f"Đang vẽ phân cảnh {n}/{len(todo)}")
+            scene = lib.film(fid)["episodes"][e]["scenes"][s]
+            body, refs = shot_prompt(lib, film, scene, chars, keyframe=None, chain=False, for_image=True)
+            task = client.create_image(KEYFRAME_PROMPT.format(aspect=film["aspect"], body=body),
+                                       [reference_for_api(r, folder) for r in refs], film["aspect"])
+            name = f"{scene['id']}-{int(time.time())}.webp"
+            _wait_image(client, task, folder / name, poll, timeout)
+            with lib.lock:
+                fresh = lib.film(fid)
+                old = fresh["episodes"][e]["scenes"][s].get("keyframe")
+                fresh["episodes"][e]["scenes"][s]["keyframe"] = name
+                lib.save_film(fresh)
+            if old and old != name:
+                (folder / old).unlink(missing_ok=True)
+        return lib.update_film(fid, keyframe_status="")
+    except (ApiError, FactoryError, OSError, ValueError) as exc:
+        lib.update_film(fid, keyframe_status=f"Lỗi vẽ phân cảnh: {str(exc)[:200]}")
+        raise
+
+
+def clear_keyframe(lib: Library, fid: str, sid: str) -> dict:
+    with lib.lock:
+        film = lib.film(fid)
+        e, s, scene = find_scene(film, sid)
+        if scene.get("keyframe"):
+            (lib.film_dir(fid) / "keyframes" / scene["keyframe"]).unlink(missing_ok=True)
+        film["episodes"][e]["scenes"][s]["keyframe"] = None
+        return lib.save_film(film)
+
+
+# ---- post-production -----------------------------------------------------------------
+def chosen_clip(rows: dict[str, JobRow], e_no: int, scene: dict) -> Path | None:
+    for job in (scene.get("pick"), base_job(e_no, scene)):
+        row = rows.get(job or "")
+        if row and row.status == DONE and row.output and Path(row.output).is_file():
+            return Path(row.output)
+    return None
+
+
+def _recipe(*parts: object) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def produce_episode(lib: Library, film: dict, rows: dict[str, JobRow], e_no: int, final_dir: Path) -> Path | None:
+    """Join the chosen clips of one episode with smooth transitions, then subtitles, title
+    card, background music and 1080p. Skips work when nothing changed."""
+    episode = film["episodes"][e_no - 1]
+    clips = [chosen_clip(rows, e_no, s) for s in episode["scenes"]]
+    if not clips or any(c is None for c in clips):
+        return None
+    post = {**POST_DEFAULTS, **(film.get("post") or {})}
+    music = lib.film_dir(film["id"]) / post["music"] if post.get("music") else None
+    dest = final_dir / f"tap{e_no:02d}.mp4"
+    meta = final_dir / f".tap{e_no:02d}.recipe"
+    joins, groups = join_plan(lib, film, episode["scenes"])
+    recipe = _recipe(EDIT_VERSION, joins, groups, [(str(c), c.stat().st_mtime) for c in clips if c], post,
+                     episode["title"],
+                     episode.get("cta_line"),
+                     [(s.get("speaker"), s.get("dialogue")) for s in episode["scenes"]],
+                     music.stat().st_mtime if music and music.is_file() else None)
+    if dest.is_file() and meta.is_file() and meta.read_text(encoding="utf-8") == recipe:
+        return dest
+    raw, timeline = assemble([c for c in clips if c], final_dir / ".work" / f"tap{e_no:02d}-raw.mp4",
+                             film["aspect"], transition=post["transition"], loudnorm=False,
+                             joins=joins, groups=groups)
+    entries = [(a + 0.15, max(a + 0.6, b - 0.25), s["dialogue"])
+               for (a, b), s in zip(timeline, episode["scenes"]) if s.get("dialogue")]
+    srt = write_srt(entries, final_dir / f"tap{e_no:02d}.srt")
+    finish_video(raw, dest, aspect=film["aspect"],
+                 srt=srt if post["subtitles"] != "none" else None, burn=post["subtitles"] == "burn",
+                 music=music if music and music.is_file() else None, music_db=float(post["music_db"]),
+                 title=f"Tập {e_no}: {episode['title']}" if post["title_card"] else "",
+                 upscale=bool(post["upscale"]),
+                 cta=(episode.get("cta_line") or (film.get("ad") or {}).get("cta") or "")
+                 if film.get("kind") == "ad" and post.get("cta_card", True) else "")
+    raw.unlink(missing_ok=True)
+    meta.write_text(recipe, encoding="utf-8")
+    return dest
+
+
+def produce_film(lib: Library, film: dict, rows: dict[str, JobRow], final_dir: Path,
+                 log: Callable[[str], None] = lambda _m: None) -> list[Path]:
+    made: list[Path] = []
+    for e_no in range(1, len(film.get("episodes") or []) + 1):
+        out = produce_episode(lib, film, rows, e_no, final_dir)
+        if out:
+            made.append(out)
+            log(f"★ Tập {e_no} hoàn thiện → {out.name}")
+    full = join_full(final_dir, film)
+    if full:
+        made.append(full)
+        log(f"★ Trọn bộ {len(film['episodes'])} tập → {full.name}")
+    return made
+
+
+# ---- long quick videos (Tạo video > 10 s): Muse plans beats, parts render chained ------
+CLIP_SECONDS = 10
+MAX_LONG_SECONDS = 300
+GENERIC_BEAT = ("Diễn biến tiếp theo một cách tự nhiên: hành động mới, không lặp lại đoạn trước, "
+                "không nói lại lời thoại đã nói.")
+
+BEATS_PROMPT = """Chia ý tưởng video sau thành đúng {parts} đoạn liên tiếp, mỗi đoạn là một cú máy ~10 giây
+nối tiếp nhau liền mạch (tổng {seconds} giây). Mỗi đoạn có hành động mới, không lặp lại đoạn trước.
+Giữ nguyên nhân vật, bối cảnh, lời thoại trong ngoặc kép.
+Ý tưởng: {prompt}
+Trả về JSON: {{"beats": ["mô tả đoạn 1", "mô tả đoạn 2", ...]}}"""
+
+
+def long_parts(seconds: int) -> list[int]:
+    """Split a long video into Muse-sized parts: 25 s -> [10, 10, 5] (last part >= 5 s)."""
+    seconds = max(1, int(seconds))
+    n = math.ceil(seconds / CLIP_SECONDS)
+    return [CLIP_SECONDS] * (n - 1) + [max(5, seconds - CLIP_SECONDS * (n - 1))]
+
+
+def plan_beats(client: MuseClient, prompt: str, parts: int, seconds: int) -> list[str]:
+    """Ask Muse for one beat per part. Never raises: falls back to the idea + generic beats."""
+    from .writer import SYSTEM as SCRIPT_SYSTEM, extract_json as _extract_json
+    beats: list[str] = []
+    try:
+        data = _extract_json(client.chat(BEATS_PROMPT.format(parts=parts, seconds=seconds, prompt=prompt),
+                                         SCRIPT_SYSTEM))
+        for item in data.get("beats") or []:
+            text = item.get("shot") if isinstance(item, dict) else item
+            if isinstance(text, str) and text.strip():
+                beats.append(text.strip()[:600])
+    except (ApiError, FactoryError):
+        beats = []
+    beats = beats[:parts] or [prompt]
+    return beats + [GENERIC_BEAT] * (parts - len(beats))
+
+
+def long_specs(prompt: str, aspect: str, seconds: int, images: tuple[str, ...], base_id: str,
+               beats: list[str], extra: str = "") -> list[JobSpec]:
+    """Part 1 carries the reference images; each later part continues from the previous
+    part's last frame (the runner drops the ⟦…⟧ line when that frame is missing)."""
+    durations = long_parts(seconds)
+    n = len(durations)
+    specs: list[JobSpec] = []
+    for i, dur in enumerate(durations, start=1):
+        lines = [f"Đoạn {i}/{n} của một video liền mạch dài {seconds} giây.",
+                 f"Bối cảnh chung (chỉ để giữ mạch, không diễn lại toàn bộ): {prompt}"]
+        if i > 1:
+            lines.append("⟦[图1] là khung hình cuối của đoạn trước: bắt đầu từ đúng khung đó, "
+                         "nối tiếp liền mạch hành động, bối cảnh và ánh sáng.⟧")
+        lines.append(f"ĐOẠN NÀY: {beats[i - 1] if i - 1 < len(beats) else GENERIC_BEAT}")
+        specs.append(JobSpec(job_id=f"{base_id}-d{i:02d}", prompt="\n".join(lines), aspect=aspect, duration=dur,
+                             images=images if i == 1 else (), group=base_id, order=i, extra=extra,
+                             after=f"{base_id}-d{i - 1:02d}" if i > 1 else "", chain=i > 1))
+    return specs
+
+
+def join_full(final_dir: Path, film: dict) -> Path | None:
+    """Join every finished episode into one long film (tron-bo.mp4). Episodes already share
+    one format, so this is a fast stream copy."""
+    count = len(film.get("episodes") or [])
+    parts = [final_dir / f"tap{i:02d}.mp4" for i in range(1, count + 1)]
+    if count < 2 or not all(p.is_file() for p in parts):
+        return None
+    dest = final_dir / f"{FULL_FILM}.mp4"
+    if dest.is_file() and dest.stat().st_mtime >= max(p.stat().st_mtime for p in parts):
+        return dest
+    return concat_files(parts, dest, loudnorm=False)

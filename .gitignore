@@ -1,0 +1,13 @@
+.env
+output/
+backend/data/
+backend/muse2api/
+__pycache__/
+*.pyc
+.codegraph/
+*.part
+.playwright-mcp/
+*.db
+*.log
+.claude/
+lan-key.txt

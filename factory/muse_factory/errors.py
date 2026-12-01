@@ -1,0 +1,65 @@
+"""Turn muse2api error text (mostly Chinese) into one of four actions."""
+
+from __future__ import annotations
+
+import re
+from enum import Enum
+
+
+class Verdict(Enum):
+    RETRY = "retry"        # temporary: busy, timeout, network -> try again with backoff
+    WAIT_QUOTA = "quota"   # account out of allowance -> pause the batch, try later
+    REJECTED = "rejected"  # Muse refused / bad input -> needs a prompt or file change
+    FATAL = "fatal"        # no usable account / wrong key -> stop the whole batch
+
+
+# Order matters: the first match wins.
+_RULES: list[tuple[Verdict, re.Pattern[str]]] = [
+    (Verdict.FATAL, re.compile(
+        r"没有可用(的生成)?账号|会话认证失败|已被 muse\.ai 登出|API key|Authorization|"
+        r"HTTP 401", re.I)),
+    (Verdict.WAIT_QUOTA, re.compile(r"额度|quota|rate.?limit|HTTP 429", re.I)),
+    (Verdict.REJECTED, re.compile(
+        r"模型未生成媒体|仅返回文本|refus|格式无效|编码无效|不受支持|超过 \d+ ?MiB|"
+        r"参考素材最多|参考图必须|无法确认参考视频时长|HTTP 400|HTTP 422", re.I)),
+]
+
+
+def classify(message: str) -> Verdict:
+    for verdict, pattern in _RULES:
+        if pattern.search(message or ""):
+            return verdict
+    return Verdict.RETRY
+
+
+class FactoryError(RuntimeError):
+    """Error shown to the user as-is (already in Vietnamese)."""
+
+
+# muse2api speaks Chinese; show users what happened in plain Vietnamese (first match wins)
+_VI: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"首字响应超时|等待助手|回复超时|Still sending|VM 连接超时"),
+     "Muse phản hồi quá chậm (đang quá tải). Thử lại sau ít phút."),
+    (re.compile(r"没有可用(的生成)?账号|没有可用账号"), "Không còn tài khoản Muse dùng được. Vào Tài khoản để kiểm tra."),
+    (re.compile(r"会话认证失败|登出|HTTP 401"), "Tài khoản Muse bị đăng xuất. Đăng nhập lại rồi nhập lại tài khoản."),
+    (re.compile(r"额度|quota", re.I), "Tài khoản đã hết lượt Muse. Studio sẽ tự chạy tiếp khi có lượt mới."),
+    (re.compile(r"模型未生成媒体|仅返回文本"), "Muse từ chối nội dung này. Viết lại mô tả nhẹ nhàng hơn."),
+    (re.compile(r"排队时限|等待空闲账号|繁忙"), "Tất cả tài khoản đang bận. Thử lại sau."),
+    (re.compile(r"超时"), "Quá thời gian chờ Muse."),
+    (re.compile(r"HTTP 0:|không kết nối được"), "Server Muse chưa chạy. Mở start.bat."),
+]
+
+
+def vi_reason(message: str) -> str:
+    """Plain Vietnamese for a muse2api error; unknown messages pass through (shortened)."""
+    for pattern, text in _VI:
+        if pattern.search(message or ""):
+            return text
+    bare = re.sub(r"^(?:HTTP \d+:\s*)+", "", message or "")  # ApiError adds the prefix again
+    return (bare or "Lỗi không rõ")[:250]
+
+
+def is_transient(exc: Exception) -> bool:
+    """Worth retrying the same request a bit later (overload, timeout, network)."""
+    status = getattr(exc, "status", None)
+    return status in (0, 500, 502, 503, 504) or bool(re.search(r"超时|繁忙|timeout|timed out", str(exc), re.I))

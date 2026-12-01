@@ -1,0 +1,58 @@
+# Chạy muse2api (repo gốc trong ./muse2api, MIT) cho máy cá nhân.
+# Khác bản gốc: chỉ mở cổng 127.0.0.1 (không lộ ra mạng LAN — /v1/media không cần key),
+# đọc key + số luồng từ ../.env, giới hạn RAM để Chromium không ăn hết máy.
+#
+#   docker compose -f backend/compose.yml --env-file .env up -d --build
+#
+name: muse-factory
+
+services:
+  muse2api:
+    build: ./muse2api
+    image: muse2api:local
+    container_name: muse2api
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MUSE2API_PORT:-18610}:18610"
+    environment:
+      - MUSE2API_KEY=${MUSE2API_KEY:?Chưa đặt MUSE2API_KEY trong .env}
+      - MUSE2API_PUBLIC_BASE=
+      # Global cap only; the real limit is per account (MultiJobPool) and Studio.capacity()
+      # (healthy accounts x jobs per account, max 16). A low value here would make the 3rd+ account idle.
+      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-16}
+      - MUSE2API_JOBS_PER_ACCOUNT=${MUSE2API_JOBS_PER_ACCOUNT:-2}
+      - MUSE2API_IMAGE_TIMEOUT=240
+      - MUSE2API_VIDEO_TIMEOUT=${MUSE2API_VIDEO_TIMEOUT:-900}
+      - MUSE2API_CHAT_TIMEOUT=600
+      - MUSE2API_FIRST_TOKEN_SECONDS=${MUSE2API_FIRST_TOKEN_SECONDS:-120}
+      - TZ=Asia/Ho_Chi_Minh
+    # muse2api gives Muse only 40 s to start answering a chat (hard-coded). Long script prompts on a
+    # busy account need longer, so widen it in the container copy only (the repo stays untouched,
+    # `git pull` still works; if upstream changes that line the sed is simply a no-op).
+    # boot_multi.py lets one account render MUSE2API_JOBS_PER_ACCOUNT videos at once (upstream: 1).
+    command: >-
+      sh -c "sed -i 's/t_sent + 40.0)/t_sent + float(__import__(\"os\").environ.get(\"MUSE2API_FIRST_TOKEN_SECONDS\", \"40\")))/' /app/engine.py
+      && exec python /app/boot_multi.py"
+    volumes:
+      - ./data:/app/data
+      - ./boot_multi.py:/app/boot_multi.py:ro
+    shm_size: "2gb"
+    mem_limit: ${MUSE2API_MEM_LIMIT:-6g}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18610/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Face likeness scoring (CPU, OpenCV YuNet + SFace). Studio sends clip frames + character photos and
+  # re-renders clips whose faces clearly drifted. Optional: Studio skips the check when it is down.
+  faceqc:
+    build: ./faceqc
+    image: muse-faceqc:local
+    container_name: muse-faceqc
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FACEQC_PORT:-18630}:18630"
+    mem_limit: 1g

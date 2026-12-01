@@ -1,0 +1,104 @@
+"""Start muse2api with N parallel jobs per Muse account (upstream allows exactly one).
+
+muse2api already renders every job in its own isolated Chromium context, but its
+AccountPoolManager leases an account for the whole job, so one account = one video at a
+time. This boot file swaps in a pool that lets each account take MUSE2API_JOBS_PER_ACCOUNT
+generation jobs at once, then serves the unchanged app. The upstream repo stays untouched.
+
+`busy_accounts` keeps its upstream meaning for everything else ("the account is doing
+something"): account tests, proxy edits and the browser warm-up still only run on an idle
+account and still block new jobs while they run.
+
+    MUSE2API_JOBS_PER_ACCOUNT=2   (1 = upstream behaviour)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+sys.path.insert(0, "/app")
+
+import uvicorn  # noqa: E402
+
+import app as muse2api  # noqa: E402
+
+PER_ACCOUNT = max(1, int(os.environ.get("MUSE2API_JOBS_PER_ACCOUNT", "1")))
+
+
+class MultiJobPool(muse2api.AccountPoolManager):
+    def __init__(self, store) -> None:
+        super().__init__(store)
+        self.jobs: dict[str, int] = {}   # generation leases per account
+        self.solo: set[str] = set()      # exclusive leases (warm-up)
+
+    def _blocked(self, exclusive: bool) -> set[str]:
+        """Accounts this lease may not take: any busy one for exclusive work; for a job,
+        accounts held exclusively (warm-up / manual operation) or already at capacity."""
+        if exclusive:
+            return set(self.busy_accounts)
+        return {a for a in self.busy_accounts if not 0 < self.jobs.get(a, 0) < PER_ACCOUNT}
+
+    def acquire(self, account_id=None, preferred_id=None, rotate=True, force_rotate=False,
+                timeout=60.0, record_use=True) -> dict:
+        exclusive = not record_use  # only the browser warm-up leases without recording use
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self.cond:
+            while True:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise muse2api.MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
+                blocked = self._blocked(exclusive)
+                acc = None
+                if account_id:
+                    acc = self.store.get_account(account_id)
+                    if not acc or not acc.get("enabled", True):
+                        raise muse2api.MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if account_id in blocked:
+                        acc = None
+                else:
+                    # least-loaded first: an idle account beats a second job on a busy one
+                    for limit in sorted({self.jobs.get(a, 0) for a in self.busy_accounts} | {0}):
+                        skip = blocked | {a for a in self.busy_accounts if self.jobs.get(a, 0) > limit}
+                        pref = preferred_id if preferred_id not in skip else None
+                        acc = self.store.pick_account(preferred_id=pref, rotate=rotate,
+                                                      force_rotate=force_rotate, exclude_ids=skip,
+                                                      record_use=record_use)
+                        if acc:
+                            break
+                if acc:
+                    aid = acc["id"]
+                    self.busy_accounts.add(aid)
+                    if exclusive:
+                        self.solo.add(aid)
+                    else:
+                        self.jobs[aid] = self.jobs.get(aid, 0) + 1
+                    return acc
+                live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
+                if not live:
+                    raise muse2api.MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
+
+    def release(self, account_id) -> None:
+        if not account_id:
+            return
+        with self.cond:
+            if account_id in self.solo:
+                self.solo.discard(account_id)
+            elif self.jobs.get(account_id, 0) > 1:
+                self.jobs[account_id] -= 1
+                self.cond.notify_all()
+                return
+            else:
+                self.jobs.pop(account_id, None)
+            self.busy_accounts.discard(account_id)  # manual operations land here too
+            self.cond.notify_all()
+
+
+if PER_ACCOUNT > 1:
+    muse2api.ACCOUNT_POOL = MultiJobPool(muse2api.store)
+    print(f"[boot_multi] {PER_ACCOUNT} parallel jobs per Muse account", flush=True)
+
+if __name__ == "__main__":
+    uvicorn.run(muse2api.app, host="0.0.0.0", port=18610)

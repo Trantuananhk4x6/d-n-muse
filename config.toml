@@ -1,0 +1,11 @@
+# Cấu hình Muse Factory. Xoá dòng nào thì dùng mặc định.
+[factory]
+max_inflight = 2        # job chạy cùng lúc — đặt bằng số tài khoản Muse khoẻ
+poll_interval = 10      # giây giữa 2 lần hỏi tiến độ
+max_attempts = 3        # thử tối đa mấy lần với lỗi tạm thời
+retry_base_delay = 60   # giây chờ trước lần thử lại đầu (sau đó nhân đôi)
+quota_wait = 1800       # hết lượt/giới hạn video 24h -> nghỉ bao lâu (giây)
+job_timeout = 1800      # 1 job quá lâu thì coi là lỗi
+default_aspect = "9:16" # 9:16 | 16:9 | 1:1
+default_duration = 10   # giây (Muse tối đa 10)
+output_dir = "output"

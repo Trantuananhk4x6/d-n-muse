@@ -1,0 +1,158 @@
+"""Face likeness check: does the face in a rendered clip still belong to the character?
+
+Muse cannot be trusted to keep a face across hundreds of clips, so after each film clip the
+Studio samples frames, sends them with the characters' own photos to the local `faceqc`
+container (OpenCV YuNet + SFace, CPU) and gets cosine similarities back. A clip whose faces
+clearly belong to nobody in the scene is rejected (ValueError -> the runner re-renders it);
+every score is saved next to the clip (<job>.face.json) for the scene card.
+
+Calibrated on 28 real Muse clips (2026-12-01): typical scores 0.15-0.45, OpenCV's same-person
+line is 0.36, so Muse rarely keeps a face exactly. A hard threshold would reject a third of all
+clips and burn quota, hence: reject only a clear miss (< REJECT_BELOW) and only once per job.
+
+The check is optional: no container, no film, no expected people or no large face -> pass.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .characters import face_refs
+from .films import find_scene
+from .library import Library
+from .media import require
+from . import identity
+
+SAME_PERSON = 0.36     # SFace cosine: same person at or above this (OpenCV's calibrated threshold)
+REJECT_BELOW = 0.18    # a clip whose typical face scores below this is clearly someone else
+MAX_REJECTS = 1        # re-render a job at most this many times for its face (quota)
+MIN_FACES = 4          # need this many large faces before judging (wide shots pass)
+FPS = 2.0              # frames sampled per second of clip
+MIN_FACE_PX = 80       # faces smaller than this are too small to judge
+JOB_RE = re.compile(r"^t(\d{2})-(s[0-9a-f]{6})(?:-b\d+)?$")
+
+
+class FaceQC:
+    """HTTP client for the faceqc container; remembers for a minute when it is down."""
+
+    def __init__(self, url: str = "http://127.0.0.1:18630", timeout: float = 120.0) -> None:
+        self.url = url.rstrip("/")
+        self.timeout = timeout
+        self._down_until = 0.0
+
+    def available(self) -> bool:
+        if time.time() < self._down_until:
+            return False
+        try:
+            with urllib.request.urlopen(self.url + "/health", timeout=3) as resp:
+                return resp.status == 200
+        except (OSError, urllib.error.URLError):
+            self._down_until = time.time() + 60
+            return False
+
+    def score(self, people: dict[str, list[Path]], frames: list[Path]) -> dict:
+        enc = lambda p: base64.b64encode(Path(p).read_bytes()).decode()  # noqa: E731
+        body = json.dumps({"people": {n: [enc(p) for p in refs] for n, refs in people.items()},
+                           "frames": [enc(f) for f in frames], "min_face": MIN_FACE_PX}).encode()
+        req = urllib.request.Request(self.url + "/score", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read())
+
+
+def sample_frames(clip: Path, folder: Path, fps: float = FPS, limit: int = 24) -> list[Path]:
+    """JPEG frames at `fps`, longest side 720 px."""
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run([require("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
+                    "-vf", f"fps={fps},scale='if(gt(iw,ih),720,-2)':'if(gt(iw,ih),-2,720)'",
+                    "-frames:v", str(limit), "-q:v", "3", str(folder / "f%03d.jpg")],
+                   capture_output=True, timeout=300)
+    return sorted(folder.glob("f*.jpg"))
+
+
+def expected_people(lib: Library, film: dict, scene: dict) -> dict[str, list[Path]]:
+    """Name -> reference photos of everyone the scene should show (real photos first)."""
+    ident = film.get("identity") or {}
+    cast = {c["id"]: c for c in (lib.character(cid) for cid in film.get("cast") or [] if _exists(lib, cid))}
+    by_name = {c["name"]: c for c in cast.values()}
+    if ident.get("characters"):
+        people = identity.scene_people(ident, scene)
+    else:
+        people = [{"name": n, "cid": by_name[n]["id"]} for n in scene.get("characters") or [] if n in by_name]
+    out: dict[str, list[Path]] = {}
+    for person in people:
+        member = cast.get(person.get("cid") or "")
+        refs = face_refs(lib, member, 3) if member else identity.ref_paths(lib, film, person, "c")
+        if refs:
+            out[person["name"]] = [Path(r) for r in refs]
+    return out
+
+
+def _exists(lib: Library, cid: str) -> bool:
+    try:
+        lib.character(cid)
+        return True
+    except LookupError:
+        return False
+
+
+def summarise(result: dict) -> dict:
+    """Per-clip numbers: typical (median) and low (20th percentile) best score over large faces."""
+    scores = sorted(f["score"] for f in result.get("faces") or [])
+    if not scores:
+        return {"faces": 0, "median": None, "low": None}
+    return {"faces": len(scores), "median": scores[len(scores) // 2],
+            "low": scores[int(len(scores) * 0.2)], "refs": result.get("refs") or {}}
+
+
+def judge(summary: dict, rejected: int = 0) -> str | None:
+    """Vietnamese reason to re-render, or None when the clip passes."""
+    if summary["faces"] < MIN_FACES or summary["median"] is None or rejected >= MAX_REJECTS:
+        return None
+    if summary["median"] < REJECT_BELOW:
+        return f"mặt nhân vật không giống ảnh gốc (điểm {summary['median']:.2f}), dựng lại"
+    return None
+
+
+def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
+    """Score one rendered film clip; raise ValueError when its faces clearly drifted."""
+    batch, job = clip.parent.parent.name, clip.stem
+    m = JOB_RE.match(job)
+    if not batch.startswith("phim-") or not m:
+        return None
+    try:
+        film = lib.film(batch[5:])
+        _e, _s, scene = find_scene(film, m.group(2))
+    except LookupError:
+        return None
+    people = expected_people(lib, film, scene)
+    if not people or not qc.available():
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        frames = sample_frames(clip, Path(tmp))
+        if not frames:
+            return None
+        try:
+            result = qc.score(people, frames)
+        except (OSError, urllib.error.URLError, ValueError):
+            return None  # the checker failing must never block a render
+    sidecar = clip.with_suffix(".face.json")
+    try:
+        rejected = int(json.loads(sidecar.read_text(encoding="utf-8")).get("rejected") or 0)
+    except (OSError, ValueError, AttributeError):
+        rejected = 0
+    summary = {**summarise(result), "people": sorted(people), "checked": time.time()}
+    reason = judge(summary, rejected)
+    summary["rejected"] = rejected + (1 if reason else 0)
+    sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    if reason:
+        raise ValueError(reason)
+    return summary

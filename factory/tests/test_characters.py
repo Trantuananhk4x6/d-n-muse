@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from muse_factory import characters as ch
+from muse_factory.client import MuseClient
+from muse_factory.config import Settings
+from muse_factory.errors import FactoryError
+from muse_factory.library import Library
+
+
+def fake_muse_images(fail_on: int | None = None) -> mock.Mock:
+    """create_image -> task ids; get_image -> completed (or failed on call N); download writes."""
+    client = mock.Mock(spec=MuseClient)
+    calls = {"n": 0}
+
+    def create(prompt: str, images: list, aspect: str) -> str:
+        calls["n"] += 1
+        return f"task{calls['n']}"
+
+    def get(task: str) -> dict:
+        if fail_on is not None and task == f"task{fail_on}":
+            return {"status": "failed", "error": "bị từ chối"}
+        return {"status": "completed", "data": [{"url": f"/v1/media/{task}.webp"}]}
+
+    def download(url: str, dest: Path) -> int:
+        dest.write_bytes(b"RIFFwebp" + url.encode())
+        return 10
+    client.create_image.side_effect = create
+    client.get_image.side_effect = get
+    client.download.side_effect = download
+    return client
+
+
+class CharacterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+        self.char = ch.new_character(self.lib, "Lan", "áo dài trắng", [(b"a", ".jpg")], "giọng Huế")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_new_character_and_photo_numbering(self) -> None:
+        self.assertEqual(self.char["photos"], ["photo1.jpg"])
+        self.assertEqual(self.char["voice_desc"], "giọng Huế")
+        with self.assertRaises(FactoryError):
+            ch.new_character(self.lib, " ", "", [(b"a", ".jpg")])
+        with self.assertRaises(FactoryError):
+            ch.new_character(self.lib, "Không ảnh", "", [])
+        out = ch.add_photos(self.lib, self.char["id"], [(b"b", ".png"), (b"c", ".webp")])
+        self.assertEqual(out["photos"], ["photo1.jpg", "photo2.png", "photo3.webp"])
+        ch.delete_image(self.lib, self.char["id"], "photo2.png")
+        out = ch.add_photos(self.lib, self.char["id"], [(b"d", ".jpg")])
+        self.assertEqual(out["photos"][-1], "photo4.jpg")       # never reuses a number
+        with self.assertRaises(FactoryError):
+            ch.add_photos(self.lib, self.char["id"], [(b"x", ".jpg")] * 6)
+
+    def test_make_angles_in_order_with_front_as_sheet(self) -> None:
+        client = fake_muse_images()
+        out = ch.make_angles(self.lib, client, self.char["id"], poll=lambda _s: None)
+        self.assertEqual([a["view"] for a in out["angles"]], [k for k, *_ in ch.ANGLES])
+        self.assertEqual(out["sheet"], "goc-chinh-dien.webp")
+        self.assertEqual(out["sheet_status"], "done")
+        folder = self.lib.char_dir(self.char["id"])
+        self.assertTrue(all((folder / a["file"]).is_file() for a in out["angles"]))
+        first, second = client.create_image.call_args_list[:2]
+        self.assertEqual(len(first.args[1]), 1)                  # front: the photo only
+        self.assertEqual(len(second.args[1]), 2)                 # other angles: front + photo
+        self.assertIn("[图1][图2]", second.args[0])
+        self.assertEqual(client.create_image.call_args_list[-1].args[2], "9:16")   # full body is tall
+
+    def test_make_angles_only_some_views_and_failure(self) -> None:
+        out = ch.make_angles(self.lib, fake_muse_images(), self.char["id"], ["nghieng-trai"], poll=lambda _s: None)
+        self.assertEqual([a["view"] for a in out["angles"]], ["nghieng-trai"])
+        self.assertEqual(out["sheet"], "goc-nghieng-trai.webp")
+        with self.assertRaises(FactoryError):
+            ch.make_angles(self.lib, fake_muse_images(fail_on=1), self.char["id"], poll=lambda _s: None)
+        failed = self.lib.character(self.char["id"])
+        self.assertEqual(failed["sheet_status"], "failed")
+        self.assertIn("bị từ chối", failed["sheet_error"])
+
+    def test_face_refs_order_and_delete_moves_sheet(self) -> None:
+        ch.make_angles(self.lib, fake_muse_images(), self.char["id"], poll=lambda _s: None)
+        char = self.lib.character(self.char["id"])
+        names = [Path(p).name for p in ch.face_refs(self.lib, char, 6)]
+        self.assertEqual(names, ["photo1.jpg", "goc-chinh-dien.webp", "goc-nghieng-trai.webp",
+                                 "goc-nghieng-phai.webp", "goc-toan-than.webp"])   # the real photo leads
+        ch.add_photos(self.lib, self.char["id"], [(b"p2", ".jpg")])
+        char = self.lib.character(self.char["id"])
+        self.assertEqual([Path(p).name for p in ch.face_refs(self.lib, char, 3)],
+                         ["photo1.jpg", "photo2.jpg", "goc-chinh-dien.webp"])     # every real photo before angles
+        self.assertEqual(len(ch.face_refs(self.lib, char, 2)), 2)
+        wide = [Path(p).name for p in ch.face_refs(self.lib, char, 3, size="toàn cảnh")]
+        self.assertEqual(wide, ["photo1.jpg", "photo2.jpg", "goc-toan-than.webp"])  # wide shot: full body
+        out = ch.delete_image(self.lib, self.char["id"], "goc-chinh-dien.webp")
+        self.assertEqual(out["sheet"], "goc-nghieng-trai.webp")
+        self.assertFalse((self.lib.char_dir(self.char["id"]) / "goc-chinh-dien.webp").exists())
+
+    def test_cannot_delete_last_image(self) -> None:
+        with self.assertRaises(FactoryError):
+            ch.delete_image(self.lib, self.char["id"], "photo1.jpg")
+
+    def test_voice_upload_replace_and_clear(self) -> None:
+        with self.assertRaises(FactoryError):
+            ch.set_voice(self.lib, self.char["id"], b"x", ".exe")
+        ch.set_voice(self.lib, self.char["id"], b"wav", ".wav")
+        out = ch.set_voice(self.lib, self.char["id"], b"mp3", ".MP3")
+        folder = self.lib.char_dir(self.char["id"])
+        self.assertEqual(out["voice"], "giong.mp3")
+        self.assertEqual(sorted(p.name for p in folder.glob("giong.*")), ["giong.mp3"])
+        self.assertTrue(ch.voice_ref(self.lib, out).endswith("giong.mp3"))
+        cleared = ch.clear_voice(self.lib, self.char["id"])
+        self.assertIsNone(cleared["voice"])
+        self.assertIsNone(ch.voice_ref(self.lib, cleared))
+        self.assertFalse(list(folder.glob("giong.*")))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_voice_from_rendered_clip(self) -> None:
+        root = Path(self.tmp.name)
+        talking, silent = root / "talk.mp4", root / "silent.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x568:d=3",
+                        "-f", "lavfi", "-i", "sine=f=300:d=3", "-pix_fmt", "yuv420p", "-shortest", str(talking)],
+                       check=True, capture_output=True)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x568:d=2",
+                        "-pix_fmt", "yuv420p", str(silent)], check=True, capture_output=True)
+        out = ch.voice_from_clip(self.lib, self.char["id"], talking, "Tập 1, cảnh 2")
+        self.assertEqual((out["voice"], out["voice_from"]), ("giong.mp3", "Tập 1, cảnh 2"))
+        self.assertGreater((self.lib.char_dir(self.char["id"]) / "giong.mp3").stat().st_size, 1000)
+        with self.assertRaises(FactoryError):
+            ch.voice_from_clip(self.lib, self.char["id"], silent, "x")
+
+
+if __name__ == "__main__":
+    unittest.main()

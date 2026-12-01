@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from muse_factory.client import MuseClient
+from muse_factory.config import Settings
+from muse_factory.jobs import JobSpec
+from muse_factory.media import VideoInfo
+from muse_factory.runner import Runner, write_report
+from muse_factory.store import Store
+
+from fake_server import FakeMuse
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def ok_video(_path: Path) -> VideoInfo:
+    return VideoInfo(seconds=10.0, width=720, height=1280, has_audio=True)
+
+
+def spec(job_id: str, prompt: str, **kw: object) -> JobSpec:
+    return JobSpec(job_id=job_id, prompt=prompt, aspect="9:16", duration=10, **kw)
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.settings = Settings(api_key="k", max_inflight=2, poll_interval=5, max_attempts=3,
+                                 retry_base_delay=30, quota_wait=600,
+                                 output_dir=root / "out", db_path=root / "out" / "f.db")
+        self.store = Store(self.settings.db_path)
+        self.logs: list[str] = []
+        self.time = FakeTime()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def run_batch(self, fake: FakeMuse, specs: list[JobSpec], **settings: object):
+        s = replace(self.settings, server=fake.url, **settings)
+        self.store.sync("b", specs)
+        runner = Runner(s, MuseClient(s.server, s.api_key), self.store, "b",
+                        refs_dir=Path(self.tmp.name), log=self.logs.append, verify=ok_video,
+                        clock=self.time.clock, sleep=self.time.sleep)
+        return runner.run()
+
+    def test_mixed_batch_ends_with_right_states(self) -> None:
+        specs = [spec("a", "a cat"), spec("b", "REFUSE this"), spec("c", "FLAKY dog"),
+                 spec("d", "QUOTA bird"), spec("e", "LOST fish")]
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, specs)
+            created = len(fake.created)
+        self.assertIsNone(out.fatal)
+        self.assertEqual(out.counts, {"pending": 0, "running": 0, "done": 4, "failed": 1})
+        by_id = {r.job_id: r for r in self.store.rows("b")}
+        self.assertEqual(by_id["b"].status, "failed")
+        self.assertIn("模型未生成媒体", by_id["b"].error or "")
+        self.assertEqual(by_id["c"].attempts, 2)          # flaky cost one real attempt
+        self.assertEqual(by_id["d"].attempts, 1)          # quota wait is not charged
+        self.assertEqual(by_id["e"].attempts, 1)          # lost task is not charged
+        self.assertEqual(created, 10)                     # 5 first tries + flaky, quota, lost + 2 softened refusals
+        for job in "acde":
+            self.assertTrue((self.settings.output_dir / "b" / "clips" / f"{job}.mp4").is_file())
+        report = write_report(self.settings, self.store, "b").read_text(encoding="utf-8-sig")
+        self.assertIn("REFUSE this", report)
+
+    def test_refused_prompt_is_softened_and_rendered(self) -> None:
+        specs = [spec("s", "⟦[图1] là khung cuối⟧ SHY Vũ Lâm ôm chặt Hữu Tiến [音频1]")]
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, specs)
+            prompts = [c["prompt"] for c in fake.created]
+        self.assertEqual(out.counts["done"], 1)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("lành mạnh", prompts[1])
+        self.assertNotIn("ôm chặt", prompts[1])
+        self.assertIn("[音频1]", prompts[1])
+        self.assertEqual(self.store.rows("b")[0].attempts, 2)
+        self.assertTrue(any("viết lại mô tả" in line for line in self.logs))
+
+    def test_broken_input_is_not_softened(self) -> None:
+        self.store.sync("b", [spec("x", "a cat")])
+        runner = Runner(self.settings, MuseClient("http://127.0.0.1:9", "k"), self.store, "b",
+                        refs_dir=Path(self.tmp.name), log=self.logs.append, verify=ok_video,
+                        clock=self.time.clock, sleep=self.time.sleep)
+        runner._on_error(self.store.rows("b")[0], "图片格式无效", 1)
+        self.assertEqual(self.store.rows("b")[0].status, "failed")
+
+    def test_never_more_than_inflight(self) -> None:
+        specs = [spec(f"j{i}", f"scene {i}") for i in range(7)]
+        with FakeMuse(polls_to_finish=3) as fake:
+            peak = 0
+            original = self.store.mark_running
+
+            def spy(*args: object, **kw: object) -> None:
+                nonlocal peak
+                original(*args, **kw)  # type: ignore[arg-type]
+                peak = max(peak, self.store.counts("b")["running"])
+            self.store.mark_running = spy  # type: ignore[method-assign]
+            out = self.run_batch(fake, specs, max_inflight=3)
+        self.assertEqual(out.counts["done"], 7)
+        self.assertLessEqual(peak, 3)
+
+    def test_rerun_skips_finished_jobs(self) -> None:
+        with FakeMuse() as fake:
+            self.run_batch(fake, [spec("a", "one"), spec("b", "two")])
+            self.run_batch(fake, [spec("a", "one"), spec("b", "two"), spec("c", "three")])
+            self.assertEqual(len(fake.created), 3)
+
+    def test_changed_prompt_renders_again(self) -> None:
+        with FakeMuse() as fake:
+            self.run_batch(fake, [spec("a", "one")])
+            self.run_batch(fake, [spec("a", "one, but sunset")])
+            self.assertEqual([c["prompt"] for c in fake.created], ["one", "one, but sunset"])
+
+    def test_wrong_key_stops_batch_without_burning_attempts(self) -> None:
+        with FakeMuse(api_key="right") as fake:
+            out = self.run_batch(fake, [spec("a", "x"), spec("b", "y")], api_key="wrong")
+        self.assertIsNotNone(out.fatal)
+        self.assertEqual(out.counts["pending"], 2)
+        self.assertTrue(all(r.attempts == 0 for r in self.store.rows("b")))
+
+    def test_resume_polls_running_job_instead_of_resubmitting(self) -> None:
+        with FakeMuse(polls_to_finish=1) as fake:
+            self.store.sync("b", [spec("a", "resume me")])
+            client = MuseClient(fake.url, "k")
+            remote = client.create_video({"prompt": "resume me"})
+            self.store.mark_running("b", "a", remote, 1)
+            out = self.run_batch(fake, [spec("a", "resume me")])
+            self.assertEqual(len(fake.created), 1)
+        self.assertEqual(out.counts["done"], 1)
+
+    def test_local_reference_image_sent_as_data_url(self) -> None:
+        img = Path(self.tmp.name) / "p.png"
+        img.write_bytes(b"\x89PNG fake")
+        with FakeMuse() as fake:
+            self.run_batch(fake, [spec("a", "product", images=("p.png",))])
+            sent = fake.created[0]["images"][0]
+        self.assertTrue(sent.startswith("data:image/png;base64,"))
+
+    def test_missing_reference_fails_only_that_job(self) -> None:
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, [spec("a", "x", images=("nope.png",)), spec("b", "y")])
+        self.assertEqual(out.counts["failed"], 1)
+        self.assertEqual(out.counts["done"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

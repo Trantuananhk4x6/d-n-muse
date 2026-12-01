@@ -1,0 +1,487 @@
+"""Ad studio ("Quảng cáo"): purpose + tagged references (NV characters, SP products, BC places)
++ idea -> an AI plan of N shots -> Muse images or videos.
+
+References keep stable tags (NV1, SP2, BC1). The planner writes shots that name those tags; each
+shot's tags become Muse tokens [图1]..[图N] in the order they are attached, so the right face,
+product and place reach the right picture.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from .batch import list_media, media_dir
+from .characters import face_refs
+from .client import ApiError, MuseClient, reference_for_api
+from .config import Settings
+from .errors import FactoryError
+from .heal import is_refusal, soften
+from .jobs import JobSpec
+from .jsonfile import read_json, write_json
+from .library import Library, new_id
+from .media import _ffmpeg
+
+CAMPAIGN_DIR = "quang-cao"
+MAX_SHOTS = 24
+MAX_REFS = 10                      # Muse: references per request
+FACES_PER_CHARACTER = 2            # real photo + one more angle keeps the face
+ROLES = {"character": "NV", "product": "SP", "place": "BC"}
+ROLE_ORDER = ("character", "product", "place")
+IMAGE_ASPECTS = ("1:1", "4:5", "3:4", "9:16", "16:9", "4:3")
+VIDEO_ASPECTS = ("9:16", "16:9", "1:1")
+VIDEO_SECONDS = (5, 10)
+
+# key, label, what a great result looks like (planner guidance)
+PURPOSES: list[tuple[str, str, str]] = [
+    ("san-pham", "Quảng cáo sản phẩm",
+     "Product hero ads: the product is the star, crisp and true to the reference (shape, colour, logo, "
+     "label text). Mix hero packshot, product in use by the character, lifestyle context, detail close-up, "
+     "benefit demonstration, before/after feeling. Premium commercial lighting."),
+    ("thoi-trang", "Lookbook / thời trang",
+     "Fashion lookbook: full-body and three-quarter poses, editorial framing, outfit details, confident "
+     "model posture, clean backgrounds or real streets, consistent styling across the set."),
+    ("mang-xa-hoi", "Bài mạng xã hội",
+     "Scroll-stopping social posts: bold simple composition readable on a phone, authentic UGC feel, "
+     "emotion and relatability, clear focal point."),
+    ("thumbnail", "Thumbnail video",
+     "YouTube/TikTok thumbnails: one expressive face or product big in frame, strong contrast, "
+     "simple background, room for a short title, instantly readable at small size."),
+    ("poster", "Poster / banner",
+     "Poster and banner key visuals: strong hierarchy, generous negative space for text, symmetrical or "
+     "dynamic layout, campaign-grade art direction."),
+    ("concept", "Nhân vật / concept",
+     "Character and concept art: consistent identity across poses and expressions, turnarounds, "
+     "costume and prop details, mood exploration."),
+    ("cau-chuyen", "Minh hoạ câu chuyện",
+     "Story illustration: a sequence of moments with a beginning, rising action and payoff, same "
+     "characters and places throughout, cinematic staging."),
+    ("mon-an", "Ảnh món ăn / menu",
+     "Food and menu photography: appetising hero dish, steam and texture, top-down and 45-degree angles, "
+     "natural window light, props that suit the cuisine, menu-ready clean shots."),
+]
+STYLES = {
+    "chan-thuc": ("Chân thực", "ảnh chụp chân thực như máy ảnh full-frame, ống kính 50-85mm, ánh sáng thật, "
+                               "chi tiết da và chất liệu sắc nét, màu tự nhiên"),
+    "dien-anh": ("Điện ảnh", "khung hình điện ảnh, ánh sáng có chủ đích, độ sâu trường ảnh nông, "
+                             "màu phim cao cấp, cảm giác TVC"),
+    "3d": ("Hoạt hình 3D", "hoạt hình 3D chất lượng phim chiếu rạp, vật liệu mềm mại, ánh sáng toàn cục, "
+                           "nhân vật dễ thương nhưng vẫn giữ nét mặt theo ảnh"),
+    "anime": ("Anime", "phong cách anime vẽ tay, nét viền sạch, màu tươi, nền chi tiết, "
+                       "nhân vật giữ đặc điểm nhận diện theo ảnh"),
+}
+TEXT_MODES = ("none", "title")
+_TAG = re.compile(r"\b(NV|SP|BC)\s?(\d{1,2})\b")
+_LOCK = threading.RLock()
+
+SYSTEM = (
+    "You are the creative director of a top advertising studio. You plan a set of AI-generated "
+    "{kind} for one brief. Every shot must be visibly different (angle, framing, action, setting or "
+    "moment) while the people, products and places stay exactly the ones in the references. "
+    "Write every prompt in Vietnamese, concrete and visual: subject, action, composition, camera, "
+    "light, background, mood. Refer to references ONLY by their tags (NV1, SP1, BC1...) and list the "
+    "tags each shot uses. Never invent a brand name or text that is not in the brief. "
+    "Answer with JSON only."
+)
+
+
+# ---- store -----------------------------------------------------------------
+def root(s: Settings) -> Path:
+    return s.output_dir / CAMPAIGN_DIR
+
+
+def folder(s: Settings, cid: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{10}", cid):
+        raise LookupError(cid)
+    return root(s) / cid
+
+
+def load(s: Settings, cid: str) -> dict:
+    path = folder(s, cid) / "campaign.json"
+    if not path.is_file():
+        raise LookupError(cid)
+    return read_json(path)  # type: ignore[return-value]
+
+
+def save(s: Settings, data: dict) -> dict:
+    with _LOCK:
+        data["updated"] = time.time()
+        write_json(folder(s, data["id"]) / "campaign.json", data)
+    return data
+
+
+def update(s: Settings, cid: str, **changes: object) -> dict:
+    with _LOCK:
+        data = load(s, cid)
+        data.update(changes)
+        return save(s, data)
+
+
+def update_shot(s: Settings, cid: str, key: str, **changes: object) -> dict:
+    with _LOCK:
+        data = load(s, cid)
+        for shot in data.get("shots") or []:
+            if shot["key"] == key:
+                shot.update(changes)
+        return save(s, data)
+
+
+def all_campaigns(s: Settings) -> list[dict]:
+    items = []
+    for path in root(s).glob("*/campaign.json"):
+        try:
+            items.append(read_json(path))
+        except (OSError, ValueError):
+            continue
+    return sorted(items, key=lambda c: -c.get("created", 0))
+
+
+def delete(s: Settings, cid: str) -> None:
+    shutil.rmtree(folder(s, cid), ignore_errors=True)
+
+
+# ---- brief -------------------------------------------------------------------
+def _pick(value: object, allowed: tuple[str, ...] | dict, default: str) -> str:
+    return str(value) if str(value) in allowed else default
+
+
+def clean_brief(body: dict, s: Settings, lib: Library) -> dict:
+    """Validate the form. References keep their tags; new ones get the next free number per role."""
+    output = _pick(body.get("output"), ("image", "video"), "image")
+    aspects = VIDEO_ASPECTS if output == "video" else IMAGE_ASPECTS
+    try:
+        count = max(1, min(MAX_SHOTS, int(body.get("count") or 4)))
+        seconds = int(body.get("seconds") or 10)
+    except (TypeError, ValueError):
+        raise FactoryError("Số lượng không hợp lệ") from None
+    media = list_media(s)
+    refs: list[dict] = []
+    used: dict[str, set[int]] = {r: set() for r in ROLES}
+    raw = [r for r in body.get("refs") or [] if isinstance(r, dict)]
+    for r in raw:                                 # keep tags the user already sees
+        m = _TAG.fullmatch(str(r.get("tag") or ""))
+        role = str(r.get("role") or "")
+        if m and role in ROLES and ROLES[role] == m.group(1):
+            used[role].add(int(m.group(2)))
+    for r in raw:
+        role = str(r.get("role") or "")
+        source = str(r.get("source") or "")
+        rid = str(r.get("id") or "")
+        if role not in ROLES or source not in ("media", "char"):
+            continue
+        if source == "media" and (rid not in media or media[rid].get("kind") != "image"):
+            raise FactoryError("Một ảnh tham chiếu đã bị xoá, hãy thêm lại")
+        if source == "char":
+            try:
+                char = lib.character(rid)
+            except LookupError:
+                raise FactoryError("Một nhân vật đã bị xoá, hãy chọn lại") from None
+        tag = str(r.get("tag") or "")
+        m = _TAG.fullmatch(tag)
+        if not (m and ROLES[role] == m.group(1)):
+            n = 1
+            while n in used[role]:
+                n += 1
+            used[role].add(n)
+            tag = f"{ROLES[role]}{n}"
+        name = str(r.get("name") or "").strip()[:60]
+        if source == "char" and not name:
+            name = char["name"]
+        note = str(r.get("note") or "").strip()[:300]
+        if source == "char" and not note:
+            note = str(char.get("description") or "")[:300]
+        refs.append({"tag": tag, "role": role, "source": source, "id": rid, "name": name, "note": note})
+    if len({r["tag"] for r in refs}) != len(refs):
+        raise FactoryError("Hai tham chiếu trùng mã")
+    if len(refs) > 20:
+        raise FactoryError("Tối đa 20 tham chiếu")
+    idea = str(body.get("idea") or "").strip()[:3000]
+    if not idea and not refs:
+        raise FactoryError("Hãy thêm ảnh tham chiếu hoặc viết ý tưởng")
+    return {
+        "purpose": _pick(body.get("purpose"), tuple(k for k, *_ in PURPOSES), "san-pham"),
+        "output": output, "idea": idea, "count": count,
+        "text": _pick(body.get("text"), TEXT_MODES, "none"),
+        "aspect": _pick(body.get("aspect"), aspects, aspects[0] if output == "video" else "1:1"),
+        "style": _pick(body.get("style"), STYLES, "chan-thuc"),
+        "seconds": seconds if seconds in VIDEO_SECONDS else 10,
+        "brand": str(body.get("brand") or "").strip()[:80],
+        "refs": refs,
+    }
+
+
+def new_campaign(s: Settings, brief: dict, title: str = "") -> dict:
+    cid = new_id()
+    label = dict((k, v) for k, v, _ in PURPOSES)[brief["purpose"]]
+    data = {"id": cid, "created": time.time(), "title": title.strip()[:80] or
+            (brief["idea"][:48] or label), **brief, "shots": [], "plan_status": "", "plan_error": None}
+    return save(s, data)
+
+
+# ---- reference files -----------------------------------------------------------
+def ref_files(s: Settings, lib: Library, ref: dict) -> list[str]:
+    if ref["source"] == "media":
+        item = list_media(s).get(ref["id"])
+        path = media_dir(s) / item["file"] if item else None
+        return [str(path)] if path and path.is_file() else []
+    try:
+        char = lib.character(ref["id"])
+    except LookupError:
+        return []
+    return face_refs(lib, char, FACES_PER_CHARACTER)
+
+
+def _thumb(src: Path, cache: Path) -> bytes | None:
+    """Small JPEG for the planner to look at (vision): cheap and under every size limit."""
+    dest = cache / f"{src.stem}-{int(src.stat().st_mtime)}.jpg"
+    if not dest.is_file():
+        cache.mkdir(parents=True, exist_ok=True)
+        try:
+            _ffmpeg(["-i", str(src), "-frames:v", "1", "-vf", "scale='min(512,iw)':-2", "-q:v", "4", str(dest)],
+                    60, "ảnh xem trước")
+        except (FactoryError, OSError):
+            return None
+    return dest.read_bytes() if dest.is_file() else None
+
+
+# ---- planning ------------------------------------------------------------------
+def _purpose(key: str) -> tuple[str, str]:
+    for k, label, guide in PURPOSES:
+        if k == key:
+            return label, guide
+    return PURPOSES[0][1], PURPOSES[0][2]
+
+
+def plan_request(c: dict, shown: list[str]) -> str:
+    label, guide = _purpose(c["purpose"])
+    kind = "video clips" if c["output"] == "video" else "images"
+    lines = [f"Purpose: {label}. {guide}",
+             f"Output: {c['count']} {kind}, aspect {c['aspect']}, style: {STYLES[c['style']][1]}."]
+    if c["output"] == "video":
+        lines.append(f"Each clip is {c['seconds']} seconds: describe one continuous action with clear camera "
+                     "movement (push-in, orbit, tracking, reveal), natural motion and a strong final frame. "
+                     "No hard cuts inside a clip, calm readable pacing.")
+    if c["text"] == "title":
+        lines.append("Each shot carries one short Vietnamese headline (max 6 words, punchy, correct spelling) "
+                     "in field 'headline'; compose with clean space for it.")
+    else:
+        lines.append("No text in the image: leave 'headline' empty.")
+    if c.get("brand"):
+        lines.append(f"Brand: {c['brand']}.")
+    lines.append("Brief / idea: " + (c["idea"] or "(none: infer the best campaign from the references)"))
+    if c["refs"]:
+        lines.append("References (images attached in this order: " + (", ".join(shown) or "none") + "):")
+        for r in c["refs"]:
+            role = {"character": "character (keep the exact face)", "product": "product (keep exact shape, "
+                    "colours, logo and label)", "place": "location"}[r["role"]]
+            lines.append(f"- {r['tag']}: {role}" + (f", name: {r['name']}" if r["name"] else "")
+                         + (f", notes: {r['note']}" if r["note"] else ""))
+        lines.append("Use the references that fit each shot; products should appear in most product shots, "
+                     "a character only where a person helps the shot.")
+    lines.append(
+        f'Return JSON: {{"shots": [{{"title": "3-6 words Vietnamese", "prompt": "...", "refs": ["NV1", "SP1"], '
+        f'"headline": ""}}]}} with exactly {c["count"]} shots.')
+    return "\n".join(lines)
+
+
+def _json_block(text: str) -> object:
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```\w*\s*|\s*```$", "", text)
+    start = min((i for i in (text.find("{"), text.find("[")) if i >= 0), default=-1)
+    if start < 0:
+        raise ValueError("no json")
+    return json.JSONDecoder().raw_decode(text[start:])[0]
+
+
+def parse_plan(text: str, c: dict) -> list[dict]:
+    data = _json_block(text)
+    items = data.get("shots") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("no shots")
+    tags = {r["tag"] for r in c["refs"]}
+    shots = []
+    for item in items[:c["count"]]:
+        if not isinstance(item, dict) or not str(item.get("prompt") or "").strip():
+            continue
+        prompt = str(item["prompt"]).strip()[:1500]
+        wanted = [str(t).replace(" ", "") for t in item.get("refs") or []]
+        wanted += [f"{a}{b}" for a, b in _TAG.findall(prompt)]
+        shots.append(_shot(len(shots) + 1, str(item.get("title") or "").strip()[:60], prompt,
+                           [t for t in dict.fromkeys(wanted) if t in tags],
+                           str(item.get("headline") or "").strip()[:80] if c["text"] == "title" else ""))
+    if not shots:
+        raise ValueError("empty plan")
+    return shots
+
+
+def _shot(n: int, title: str, prompt: str, refs: list[str], headline: str = "") -> dict:
+    return {"key": f"a{n:02d}-{secrets.token_hex(2)}", "title": title or f"Cảnh {n}", "prompt": prompt,
+            "refs": refs, "headline": headline, "status": "draft", "file": None, "error": None}
+
+
+FALLBACK_ANGLES = (
+    "cận cảnh chính diện, ánh sáng mềm", "góc 3/4 có chiều sâu, hậu cảnh mờ", "toàn cảnh trong bối cảnh sử dụng",
+    "chi tiết cận macro chất liệu", "góc từ trên xuống, bố cục gọn", "khoảnh khắc tự nhiên đang sử dụng",
+    "bố cục tối giản, nhiều khoảng trống", "góc thấp tôn dáng, ánh sáng ven",
+)
+
+
+def fallback_plan(c: dict) -> list[dict]:
+    """No writer answered: still give N distinct, usable shots built from the brief."""
+    tags = [r["tag"] for r in c["refs"]]
+    subject = " cùng ".join(tags) if tags else "chủ thể chính"
+    idea = c["idea"] or _purpose(c["purpose"])[0]
+    return [_shot(i + 1, FALLBACK_ANGLES[i % len(FALLBACK_ANGLES)].split(",")[0].capitalize(),
+                  f"{idea}. {subject}, {FALLBACK_ANGLES[i % len(FALLBACK_ANGLES)]}.", tags)
+            for i in range(c["count"])]
+
+
+def plan(s: Settings, lib: Library, client: MuseClient, c: dict) -> list[dict]:
+    """Ask the writer (Claude when it has a key, else Muse) for the shot list; it looks at the references."""
+    images: list[tuple[str, bytes]] = []
+    shown: list[str] = []
+    cache = folder(s, c["id"]) / ".thumbs"
+    for r in c["refs"][:8]:
+        files = ref_files(s, lib, r)
+        data = _thumb(Path(files[0]), cache) if files else None
+        if data:
+            images.append(("image/jpeg", data))
+            shown.append(r["tag"])
+    kind = "video clips" if c["output"] == "video" else "images"
+    request = plan_request(c, shown)
+    try:
+        return parse_plan(client.chat(request, SYSTEM.format(kind=kind), images=images or None), c)
+    except (ApiError, FactoryError, ValueError, json.JSONDecodeError):
+        if not images:
+            raise
+    # some writers refuse pictures: plan from the text descriptions alone
+    return parse_plan(client.chat(request, SYSTEM.format(kind=kind)), c)
+
+
+# ---- prompts -----------------------------------------------------------------
+def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, list[str]]:
+    """Shot text with tags turned into [图N] tokens + the reference files in token order."""
+    by_tag = {r["tag"]: r for r in c["refs"]}
+    tags = [t for t in shot.get("refs") or [] if t in by_tag]
+    tags += [f"{a}{b}" for a, b in _TAG.findall(shot["prompt"]) if f"{a}{b}" in by_tag and f"{a}{b}" not in tags]
+    tags.sort(key=lambda t: ROLE_ORDER.index(by_tag[t]["role"]))
+    files: list[str] = []
+    tokens: dict[str, str] = {}
+    locks: list[str] = []
+    for tag in tags:
+        ref = by_tag[tag]
+        paths = ref_files(s, lib, ref)[:max(0, MAX_REFS - len(files))]
+        if not paths:
+            continue
+        start = len(files) + 1
+        files += paths
+        tok = "".join(f"[图{n}]" for n in range(start, start + len(paths)))
+        label = ref["name"] or {"character": "nhân vật", "product": "sản phẩm", "place": "bối cảnh"}[ref["role"]]
+        tokens[tag] = f"{label} {tok}"
+        if ref["role"] == "character":
+            locks.append(f"{label} giữ đúng gương mặt, kiểu tóc, vóc dáng như {tok}")
+        elif ref["role"] == "product":
+            locks.append(f"{label} giữ đúng hình dáng, màu sắc, logo và chữ trên bao bì như {tok}")
+        else:
+            locks.append(f"bối cảnh đúng như {tok}")
+    body = _TAG.sub(lambda m: tokens.get(f"{m.group(1)}{m.group(2)}", by_tag.get(
+        f"{m.group(1)}{m.group(2)}", {}).get("name") or ""), shot["prompt"])
+    parts = [body.strip().rstrip(".") + "."]
+    if locks:
+        parts.append("Tham chiếu: " + "; ".join(locks) + ".")
+    parts.append(f"Phong cách: {STYLES[c['style']][1]}.")
+    if c["output"] == "image":
+        parts.append(f"Khung hình {c['aspect']}, bố cục chuyên nghiệp, sắc nét, không méo tay chân hay khuôn mặt.")
+        if c["text"] == "title" and shot.get("headline"):
+            parts.append(f'Có dòng tiêu đề lớn, rõ, đúng chính tả tiếng Việt: "{shot["headline"]}", '
+                         "đặt ở vùng trống, không che sản phẩm hay khuôn mặt.")
+        else:
+            parts.append("Không chèn chữ, logo hay watermark nào ngoài chữ có sẵn trên sản phẩm.")
+    else:
+        parts.append("Chuyển động mượt, máy quay ổn định, nhịp chậm rãi dễ xem, không cắt cảnh đột ngột, "
+                     "giải phẫu tay chân và khuôn mặt tự nhiên.")
+    if c.get("brand"):
+        parts.append(f"Thương hiệu: {c['brand']}.")
+    return " ".join(parts), files
+
+
+# ---- rendering -----------------------------------------------------------------
+IMAGE_TRIES = 3
+
+
+def render_image(s: Settings, lib: Library, client: MuseClient, c: dict, shot: dict,
+                 poll: Callable[[float], object] = time.sleep, timeout: float = 600) -> str:
+    """One picture; Muse refusals get a softer prompt, busy/timeout errors another try."""
+    prompt, files = shot_prompt(s, lib, c, shot)
+    dest = folder(s, c["id"]) / f"{shot['key']}-{int(time.time())}.webp"
+    last: Exception | None = None
+    for attempt in range(1, IMAGE_TRIES + 1):
+        text = soften(prompt, attempt - 1, getattr(client, "chat", None)) if last and is_refusal(str(last)) else prompt
+        try:
+            task = client.create_image(text, [reference_for_api(p, dest.parent) for p in files], c["aspect"])
+            deadline = time.time() + timeout
+            while True:
+                res = client.get_image(task)
+                status = res.get("status")
+                if status == "completed":
+                    url = ((res.get("data") or [{}])[0]).get("url")
+                    if not url:
+                        raise FactoryError("Muse không trả ảnh")
+                    client.download(url, dest)
+                    return dest.name
+                if status == "failed":
+                    raise FactoryError(str(res.get("error") or "Muse không vẽ được"))
+                if time.time() > deadline:
+                    raise FactoryError("Quá lâu chưa vẽ xong")
+                poll(4)
+        except (ApiError, FactoryError) as exc:
+            last = exc
+            if attempt < IMAGE_TRIES and not is_refusal(str(exc)):
+                poll(10 * attempt)
+    raise FactoryError(str(last))
+
+
+def batch_name(cid: str) -> str:
+    return f"qc-{cid}"
+
+
+def video_specs(s: Settings, lib: Library, c: dict, keys: list[str] | None = None) -> list[JobSpec]:
+    specs = []
+    for n, shot in enumerate(c.get("shots") or [], start=1):
+        if keys and shot["key"] not in keys:
+            continue
+        prompt, files = shot_prompt(s, lib, c, shot)
+        specs.append(JobSpec(job_id=shot["key"], prompt=prompt, aspect=c["aspect"], duration=c["seconds"],
+                             images=tuple(files), order=n))
+    if not specs:
+        raise FactoryError("Chưa có cảnh nào để dựng")
+    return specs
+
+
+def clean_shots(c: dict, items: object) -> list[dict]:
+    """Edited shot list from the browser: keep keys, results and status of shots that did not change."""
+    if not isinstance(items, list):
+        raise FactoryError("Danh sách cảnh không hợp lệ")
+    old = {sh["key"]: sh for sh in c.get("shots") or []}
+    tags = {r["tag"] for r in c["refs"]}
+    out = []
+    for n, item in enumerate(items[:MAX_SHOTS], start=1):
+        if not isinstance(item, dict):
+            continue
+        prompt = str(item.get("prompt") or "").strip()[:1500]
+        if not prompt:
+            continue
+        prev = old.get(str(item.get("key") or ""))
+        shot = dict(prev) if prev else _shot(n, "", prompt, [])
+        shot.update(title=str(item.get("title") or shot["title"]).strip()[:60] or f"Cảnh {n}",
+                    prompt=prompt, headline=str(item.get("headline") or "").strip()[:80],
+                    refs=[t for t in dict.fromkeys(str(t) for t in item.get("refs") or []) if t in tags])
+        out.append(shot)
+    return out

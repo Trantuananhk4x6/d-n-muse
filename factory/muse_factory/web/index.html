@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector AI</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0E1016">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231D3461'/%3E%3Cpath d='M8 9l8 15 8-15' fill='none' stroke='%23F5B83D' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/films.css">
+  <link rel="stylesheet" href="/static/batch.css">
+  <link rel="stylesheet" href="/static/campaign.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="rail">
+      <a class="brand" href="#tao" aria-label="Vector AI">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8"/><path d="M8 9l8 15 8-15"/></svg>
+        <span>Vector <b>AI</b></span>
+      </a>
+      <nav class="nav" aria-label="Chính">
+        <a href="#tao" data-view="tao">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>Tạo video</span>
+        </a>
+        <a href="#phim" data-view="phim">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M8 5l-2 4M13 5l-2 4M18 5l-2 4"/></svg>
+          <span>Xưởng phim</span>
+        </a>
+        <a href="#nhan-vat" data-view="nhan-vat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="9" r="3.2"/><path d="M3 19c.9-3 3.2-4.6 6-4.6s5.1 1.6 6 4.6"/><circle cx="17" cy="8" r="2.4"/><path d="M16.5 13.2c2.2.2 3.8 1.6 4.5 3.8"/></svg>
+          <span>Nhân vật</span>
+        </a>
+        <a href="#kho-mau" data-view="kho-mau">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="m10.5 11 4 2.5-4 2.5z"/></svg>
+          <span>Kho mẫu</span>
+        </a>
+        <a href="#loat" data-view="loat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="11" width="16" height="5" rx="1.5"/><path d="M4 20h16"/></svg>
+          <span>Hàng loạt</span>
+        </a>
+        <a href="#quang-cao" data-view="quang-cao">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4a1 1 0 0 0 1 1h2l5 4V5L7 9H5a1 1 0 0 0-1 1z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/></svg>
+          <span>Quảng cáo</span>
+        </a>
+        <a href="#thu-vien" data-view="thu-vien">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/></svg>
+          <span>Thư viện</span>
+        </a>
+        <a href="#tai-khoan" data-view="tai-khoan">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c1.2-3.6 4-5.5 7-5.5s5.8 1.9 7 5.5"/></svg>
+          <span>Tài khoản</span>
+        </a>
+      </nav>
+      <div class="health" id="health" role="status">
+        <span class="dot"></span><span class="health-text">Đang kết nối</span>
+      </div>
+    </aside>
+
+    <main class="main" id="main" tabindex="-1">
+      <div class="banner" id="banner" hidden></div>
+
+      <!-- Tạo video -->
+      <section class="view" id="view-tao" aria-labelledby="h-tao">
+        <h1 id="h-tao" class="title">Hôm nay làm video gì?</h1>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <label class="sr-only" for="prompt">Mô tả video</label>
+          <textarea id="prompt" rows="3" maxlength="4000"
+            placeholder="Cô gái cầm chai serum, mỉm cười nói: &quot;Da mình căng mọng sau 7 ngày!&quot;"></textarea>
+
+          <div class="refs" id="refs" hidden></div>
+
+          <div class="controls">
+            <div class="frames" role="radiogroup" aria-label="Khung hình">
+              <button type="button" class="frame" role="radio" data-aspect="9:16" aria-checked="true">
+                <i style="--w:12px;--h:21px"></i><span>Dọc</span>
+              </button>
+              <button type="button" class="frame" role="radio" data-aspect="16:9" aria-checked="false">
+                <i style="--w:24px;--h:13.5px"></i><span>Ngang</span>
+              </button>
+              <button type="button" class="frame" role="radio" data-aspect="1:1" aria-checked="false">
+                <i style="--w:17px;--h:17px"></i><span>Vuông</span>
+              </button>
+            </div>
+
+            <div class="seg" role="radiogroup" aria-label="Thời lượng">
+              <button type="button" role="radio" data-duration="5" aria-checked="false">5s</button>
+              <button type="button" role="radio" data-duration="10" aria-checked="true">10s</button>
+              <button type="button" role="radio" data-duration="30" aria-checked="false">30s</button>
+              <button type="button" role="radio" data-duration="60" aria-checked="false">1 phút</button>
+              <button type="button" role="radio" data-duration="120" aria-checked="false">2 phút</button>
+              <button type="button" role="radio" data-duration="180" aria-checked="false">3 phút</button>
+              <button type="button" role="radio" data-duration="300" aria-checked="false">5 phút</button>
+            </div>
+
+            <div class="seg" role="radiogroup" aria-label="Số bản">
+              <button type="button" role="radio" data-count="1" aria-checked="true">1 bản</button>
+              <button type="button" role="radio" data-count="2" aria-checked="false">2</button>
+              <button type="button" role="radio" data-count="4" aria-checked="false">4</button>
+            </div>
+
+            <label class="icon-btn" title="Đính kèm ảnh, video, âm thanh, Word, PDF, Excel">
+              <input type="file" id="ref-input" multiple hidden
+                     accept="image/*,video/*,audio/*,.mkv,.docx,.xlsx,.pptx,.pdf,.txt,.md,.csv,.srt,.doc,.xls,.ppt">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7L14 4a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4L15.6 7"/></svg>
+              <span class="sr-only">Đính kèm</span>
+            </label>
+
+            <button type="submit" class="btn primary" id="create-btn">Tạo video</button>
+          </div>
+        </form>
+        <p class="hint">Câu trong ngoặc kép sẽ được nhân vật nói ra. Ảnh đầu tiên là khung mở đầu.
+          Kéo thả ảnh, video, âm thanh (tối đa 10) hoặc Word, PDF, Excel vào khung; gọi tên bằng [Ảnh 2], [Video 1], [Âm thanh 1].
+          Có tài liệu thì Muse đọc trước rồi lên nội dung.</p>
+        <p class="hint long-hint" id="length-hint" aria-live="polite" hidden></p>
+
+        <div class="block" id="working-block" hidden>
+          <h2 class="subtitle">Đang làm</h2>
+          <div class="strip" id="working"></div>
+        </div>
+
+        <div class="block">
+          <h2 class="subtitle">Vừa xong</h2>
+          <div class="grid" id="recent"></div>
+        </div>
+      </section>
+
+      <!-- Xưởng phim -->
+      <section class="view" id="view-phim" aria-label="Xưởng phim" hidden>
+        <div id="films-list">
+          <div class="head-row">
+            <h1 class="title">Xưởng phim</h1>
+            <button class="btn primary glow" type="button" id="new-film-btn">Phim mới</button>
+          </div>
+          <p class="lede">Muse viết kịch bản, mỗi cảnh thành một clip 10 giây, tự nối thành từng tập.</p>
+          <div class="films" id="films"></div>
+        </div>
+        <div id="film-detail" hidden></div>
+      </section>
+
+      <!-- Nhân vật -->
+      <section class="view" id="view-nhan-vat" aria-labelledby="h-char" hidden>
+        <div class="head-row">
+          <h1 id="h-char" class="title">Nhân vật</h1>
+          <button class="btn primary glow" type="button" id="new-char-btn">Nhân vật mới</button>
+        </div>
+        <p class="lede">Muse vẽ nhiều góc từ ảnh và khoá giọng nói, để nhân vật giữ đúng mặt, đúng giọng trong mọi cảnh.</p>
+        <div class="cast-grid" id="characters"></div>
+      </section>
+
+      <!-- Kho mẫu -->
+      <section class="view" id="view-kho-mau" aria-labelledby="h-samples" hidden>
+        <div class="head-row">
+          <h1 id="h-samples" class="title">Kho mẫu</h1>
+          <form class="inline-form" id="new-folder-form">
+            <label class="sr-only" for="new-folder-name">Tên bộ mẫu mới</label>
+            <input id="new-folder-name" placeholder="Bộ mẫu mới, ví dụ Tổng tài" maxlength="60">
+            <button class="btn primary glow" type="submit">Tạo bộ mẫu</button>
+          </form>
+        </div>
+        <p class="lede">Gom video mẫu theo chủ đề. Studio học nhịp dựng, phong cách, rồi tái tạo từng đoạn thành video thật với nhân vật của bạn.</p>
+        <div class="chips" id="sample-folders" role="tablist" aria-label="Bộ mẫu"></div>
+        <div id="sample-panel"></div>
+      </section>
+
+      <!-- Hàng loạt -->
+      <section class="view" id="view-loat" aria-labelledby="h-loat" hidden>
+        <div class="head-row">
+          <h1 id="h-loat" class="title">Hàng loạt</h1>
+          <a class="link" href="/sample.csv">Tải file CSV mẫu</a>
+        </div>
+        <p class="lede">Thả vào đây mọi thứ bạn có: Word, Excel, PowerPoint, PDF, ảnh, video gốc, âm thanh hay một danh sách prompt. Studio tách từng trang chiếu, từng dòng bảng, từng đoạn thành một video, tự gắn ảnh trong tài liệu vào đúng video, viết prompt chuẩn đạo diễn rồi dựng cả loạt.</p>
+
+        <section class="panel" aria-labelledby="h-tray">
+          <header class="panel-head">
+            <h2 id="h-tray" class="subtitle">Kho tư liệu</h2>
+            <span class="panel-meta" id="tray-meta"></span>
+            <label class="btn sm">
+              <input type="file" id="media-input" accept="image/*,video/*,audio/*,.csv,.docx,.xlsx,.pptx,.pdf,.txt,.md,.tsv,.doc,.xls,.ppt" multiple hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg>
+              Tải lên
+            </label>
+          </header>
+          <div class="tray" id="tray" aria-label="Tư liệu, bấm để chọn"></div>
+          <div class="tray-actions" id="tray-actions">
+            <label class="sr-only" for="tray-template">Mô tả mẫu cho mỗi tư liệu</label>
+            <input id="tray-template" maxlength="1000"
+              placeholder="Mô tả mẫu (tuỳ chọn), ví dụ: Người mẫu cầm [Ảnh 1] mỉm cười giới thiệu">
+            <button class="btn primary sm" type="button" id="rows-from-media">Mỗi tư liệu một video</button>
+            <button class="btn sm" type="button" id="attach-all">Gắn vào mọi dòng</button>
+            <button class="btn ghost sm" type="button" id="tray-clear">Bỏ chọn</button>
+            <button class="btn ghost sm" type="button" id="tray-delete">Xoá khỏi kho</button>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="h-rows">
+          <header class="panel-head">
+            <h2 id="h-rows" class="subtitle">Danh sách video</h2>
+            <span class="panel-meta" id="rows-meta"></span>
+            <div class="panel-tools">
+              <button class="btn sm" type="button" id="row-add">Thêm dòng</button>
+              <label class="btn sm"><input type="file" id="doc-input" accept=".docx,.xlsx,.pptx,.pdf,.txt,.md,.csv,.tsv,.doc,.xls,.ppt" multiple hidden>Nhập Word, Excel, PowerPoint</label>
+              <button class="btn sm" type="button" id="paste-open" aria-expanded="false" aria-controls="paste-box">Dán prompt</button>
+              <label class="btn sm"><input type="file" id="csv-input" accept=".csv,text/csv" hidden>Nhập CSV</label>
+              <button class="btn ghost sm" type="button" id="rows-clear">Xoá hết</button>
+            </div>
+          </header>
+          <div class="ai-bar">
+            <label class="ai-brief"><span>Yêu cầu chung cho AI <em id="ai-writer"></em></span>
+              <input id="ai-brief" maxlength="600" autocomplete="off"
+                placeholder="Ví dụ: quảng cáo mỹ phẩm cho Gen Z, nhịp nhanh, tông hồng pastel, có chữ giá trên hình"></label>
+            <button class="btn primary sm" type="button" id="rows-polish">Viết lại cho xịn</button>
+          </div>
+          <div class="ai-status" id="ai-status" role="status" aria-live="polite" hidden></div>
+          <div class="paste-box" id="paste-box" hidden>
+            <label class="sr-only" for="paste-lines">Mỗi dòng một mô tả</label>
+            <textarea id="paste-lines" rows="5" placeholder="Mỗi dòng một video, dán bao nhiêu cũng được&#10;Cô gái mở cửa quán cà phê lúc bình minh&#10;Ông chủ rót cà phê phin, khói bốc lên"></textarea>
+            <div class="paste-actions">
+              <button class="btn primary sm" type="button" id="paste-add">Thêm các dòng</button>
+            </div>
+          </div>
+          <ol class="rows" id="rows"></ol>
+        </section>
+
+        <div class="runbar" id="runbar">
+          <div class="run-fields">
+            <label class="run-name"><span>Tên lô</span>
+              <input id="batch-name" maxlength="60" placeholder="vi-du-son-moi" autocomplete="off"></label>
+            <label class="check"><input type="checkbox" id="opt-join"><span>Ghép tất cả thành một video</span></label>
+            <label class="check"><input type="checkbox" id="opt-chain" disabled><span>Liền mạch (cảnh sau nối khung cuối cảnh trước)</span></label>
+          </div>
+          <div class="run-go">
+            <span class="run-summary" id="run-summary" aria-live="polite"></span>
+            <button class="btn primary" type="button" id="run-batch">Chạy lô</button>
+          </div>
+        </div>
+        <div class="form-error" id="build-error" role="alert" hidden></div>
+
+        <h2 class="subtitle runs-title">Các lô đã chạy</h2>
+        <ul class="batches" id="batches"></ul>
+      </section>
+
+      <dialog class="sheet" id="media-picker" aria-labelledby="picker-title">
+        <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        <div class="form">
+          <h2 id="picker-title">Chọn tư liệu cho dòng</h2>
+          <p class="hint" id="picker-hint"></p>
+          <div class="tray picker" id="picker-tray"></div>
+          <div class="form-actions"><button class="btn primary" type="button" data-close>Xong</button></div>
+        </div>
+      </dialog>
+
+      <!-- Quảng cáo: ảnh + video quảng cáo theo mục đích, tham chiếu có mã NV/SP/BC -->
+      <section class="view" id="view-quang-cao" aria-labelledby="h-qc" hidden>
+        <div class="head-row">
+          <div>
+            <h1 id="h-qc" class="title">Quảng cáo</h1>
+            <p class="qc-lede">AI xem ảnh tham chiếu, lên ý tưởng từng ảnh hoặc video theo mục đích, rồi Muse dựng song song trên mọi tài khoản.</p>
+          </div>
+          <button class="btn" type="button" id="qc-new">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Chiến dịch mới</button>
+        </div>
+        <div class="qc-recent" id="qc-recent" aria-label="Chiến dịch gần đây"></div>
+
+        <div class="qc-layout">
+          <form class="qc-brief" id="qc-form" novalidate>
+            <fieldset class="qc-step">
+              <legend><span class="qc-n">1</span>Mục đích</legend>
+              <div class="qc-purposes" id="qc-purposes" role="radiogroup" aria-label="Mục đích"></div>
+              <div class="qc-row">
+                <span class="qc-label">Đầu ra</span>
+                <div class="seg" id="qc-output" role="radiogroup" aria-label="Đầu ra">
+                  <button type="button" role="radio" data-output="image">Ảnh</button>
+                  <button type="button" role="radio" data-output="video">Video</button>
+                </div>
+                <div class="seg" id="qc-seconds" role="radiogroup" aria-label="Thời lượng mỗi video" hidden>
+                  <button type="button" role="radio" data-seconds="5">5 giây</button>
+                  <button type="button" role="radio" data-seconds="10">10 giây</button>
+                </div>
+              </div>
+            </fieldset>
+
+            <fieldset class="qc-step">
+              <legend><span class="qc-n">2</span>Tham chiếu</legend>
+              <p class="qc-help">Mỗi ảnh có một mã. AI và Muse nhận đúng từng nhân vật, sản phẩm, bối cảnh theo mã đó.</p>
+              <div class="qc-groups" id="qc-refs"></div>
+              <input type="file" id="qc-file" accept="image/*" multiple hidden>
+            </fieldset>
+
+            <fieldset class="qc-step">
+              <legend><span class="qc-n">3</span>Ý tưởng</legend>
+              <textarea id="qc-idea" class="qc-input" rows="4" maxlength="3000"
+                placeholder="Ví dụ: Nồi inox 5 đáy giữ nhiệt lâu, hợp gia đình trẻ. Không khí bếp ấm cúng buổi tối, nhấn mạnh nấu nhanh và dễ rửa."></textarea>
+              <input id="qc-brand" class="qc-input" maxlength="80" placeholder="Tên thương hiệu (tuỳ chọn)">
+            </fieldset>
+
+            <fieldset class="qc-step">
+              <legend><span class="qc-n">4</span>Tuỳ chọn</legend>
+              <div class="qc-row">
+                <span class="qc-label" id="qc-count-label">Số ảnh</span>
+                <div class="qc-stepper" role="group" aria-labelledby="qc-count-label">
+                  <button type="button" data-step="-1" aria-label="Bớt">−</button>
+                  <output id="qc-count">6</output>
+                  <button type="button" data-step="1" aria-label="Thêm">+</button>
+                </div>
+              </div>
+              <div class="qc-row" id="qc-text-row">
+                <span class="qc-label">Chữ trên ảnh</span>
+                <div class="seg" id="qc-text" role="radiogroup" aria-label="Chữ trên ảnh">
+                  <button type="button" role="radio" data-text="none">Không chữ</button>
+                  <button type="button" role="radio" data-text="title">Có tiêu đề</button>
+                </div>
+              </div>
+              <div class="qc-row">
+                <span class="qc-label">Tỷ lệ</span>
+                <div class="qc-aspects" id="qc-aspects" role="radiogroup" aria-label="Tỷ lệ"></div>
+              </div>
+              <div class="qc-row">
+                <span class="qc-label">Phong cách</span>
+                <div class="seg qc-styles" id="qc-styles" role="radiogroup" aria-label="Phong cách"></div>
+              </div>
+            </fieldset>
+
+            <p class="form-error" id="qc-error" role="alert" hidden></p>
+            <button class="btn primary qc-go" id="qc-go" type="submit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+              <span>Phân tích và lên kịch bản</span>
+            </button>
+            <p class="qc-writer" id="qc-writer"></p>
+          </form>
+
+          <section class="qc-board" id="qc-board" aria-label="Kết quả" aria-live="polite"></section>
+        </div>
+      </section>
+
+      <dialog class="sheet" id="qc-char-picker" aria-labelledby="qc-char-title">
+        <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        <div class="form">
+          <h2 id="qc-char-title">Chọn nhân vật</h2>
+          <p class="hint">Nhân vật trong thư viện giữ đúng gương mặt bằng ảnh gốc và ảnh nhiều góc.</p>
+          <div class="qc-char-list" id="qc-char-list"></div>
+          <div class="form-actions"><button class="btn primary" type="button" data-close>Xong</button></div>
+        </div>
+      </dialog>
+
+      <!-- Thư viện -->
+      <section class="view" id="view-thu-vien" aria-labelledby="h-lib" hidden>
+        <h1 id="h-lib" class="title">Thư viện</h1>
+        <div class="chips" id="lib-filter" role="tablist" aria-label="Lọc theo lô"></div>
+        <div class="grid" id="library"></div>
+      </section>
+
+      <!-- Tài khoản -->
+      <section class="view" id="view-tai-khoan" aria-labelledby="h-acc" hidden>
+        <article class="account claude-card" aria-labelledby="claude-name">
+          <div class="account-head">
+            <span class="avatar">C</span>
+            <div style="min-width:0">
+              <div class="account-name" id="claude-name">Claude viết kịch bản</div>
+              <div class="account-state" id="claude-state"><span class="dot"></span><span id="claude-state-text">Chưa có key</span></div>
+            </div>
+          </div>
+          <p class="hint">Có API key Claude thì Claude viết kịch bản, lập dàn ý, phân tích nhân vật và bối cảnh, viết tiêu đề đăng bài. Muse chỉ còn vẽ ảnh và dựng video. Không có key thì Muse làm hết như cũ.</p>
+          <form id="claude-form" class="cookie-form">
+            <label class="sr-only" for="claude-key">API key Claude</label>
+            <input id="claude-key" type="password" autocomplete="off" spellcheck="false" placeholder="Dán API key Claude (sk-ant-…)">
+            <div class="row">
+              <label class="sr-only" for="claude-model">Mô hình Claude</label>
+              <select id="claude-model" class="claude-model"></select>
+              <button class="btn primary" type="submit">Lưu</button>
+              <button class="btn" type="button" id="claude-test">Kiểm tra</button>
+              <button class="btn ghost" type="button" id="claude-clear" hidden>Xoá key</button>
+            </div>
+          </form>
+        </article>
+
+        <div class="head-row">
+          <h1 id="h-acc" class="title">Tài khoản Muse</h1>
+          <a class="link" href="http://127.0.0.1:18610/admin" target="_blank" rel="noopener">Quản trị nâng cao</a>
+        </div>
+        <p class="speed-line" id="speed-line" hidden></p>
+        <div class="accounts" id="accounts"></div>
+
+        <details class="add" id="add-account">
+          <summary class="btn">Thêm tài khoản</summary>
+          <ol class="steps">
+            <li>Đăng nhập <a href="https://muse.ai" target="_blank" rel="noopener">muse.ai</a> trên Chrome.</li>
+            <li>Bấm tiện ích Muse2API, chọn Đọc và nhập. Hoặc dán cookie vào ô dưới.</li>
+          </ol>
+          <form id="cookie-form" class="cookie-form">
+            <label class="sr-only" for="cookie">Cookie muse.ai</label>
+            <textarea id="cookie" rows="3" placeholder="hatch_sess=…; hatch_gw=…"></textarea>
+            <div class="row">
+              <label class="sr-only" for="acc-label">Tên gợi nhớ</label>
+              <input id="acc-label" placeholder="Tên gợi nhớ (tuỳ chọn)">
+              <button class="btn primary" type="submit">Thêm</button>
+            </div>
+          </form>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <dialog class="player" id="player" aria-label="Xem video">
+    <button type="button" class="dlg-x" id="player-close" aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <div class="player-body">
+      <video id="player-video" controls playsinline></video>
+      <div class="player-side">
+        <p class="player-prompt" id="player-prompt"></p>
+        <p class="player-meta" id="player-meta"></p>
+        <div class="player-actions">
+          <a class="btn primary" id="player-download" download>Tải về</a>
+          <button class="btn" type="button" id="player-copy">Chép mô tả</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="sheet" id="film-dialog" aria-labelledby="film-dialog-title">
+    <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <form id="film-form" class="form">
+      <h2 id="film-dialog-title">Phim mới</h2>
+      <label class="field"><span id="title-label">Tên phim</span>
+        <input name="title" maxlength="80" placeholder="Hẹn ước dưới mưa"></label>
+      <div class="field"><span>Bắt đầu từ</span>
+        <div class="seg" id="film-mode" role="radiogroup" aria-label="Nguồn kịch bản">
+          <button type="button" role="radio" data-mode="idea" aria-checked="true">Ý tưởng</button>
+          <button type="button" role="radio" data-mode="script" aria-checked="false">Kịch bản của tôi</button>
+          <button type="button" role="radio" data-mode="ad" aria-checked="false">Quảng cáo</button>
+        </div>
+      </div>
+      <div class="ad-block" id="ad-block" hidden>
+        <div class="field-row">
+          <label class="field grow"><span>Sản phẩm *</span>
+            <input name="ad_product" maxlength="120" placeholder="Son kem lì Velvet màu đỏ gạch"></label>
+          <label class="field grow"><span>Thương hiệu</span>
+            <input name="ad_brand" maxlength="80" placeholder="Tên thương hiệu"></label>
+        </div>
+        <div class="field"><span>Ảnh sản phẩm <small>(1-4 ảnh, giữ đúng hình dáng, màu, nhãn)</small></span>
+          <div class="product-strip" id="product-strip"></div>
+          <label class="btn sm product-add"><input type="file" id="product-input" accept="image/*" multiple hidden>Thêm ảnh sản phẩm</label>
+        </div>
+        <label class="field"><span>Khách hàng mục tiêu</span>
+          <input name="ad_audience" maxlength="300" placeholder="Nữ 22-30 tuổi, dân văn phòng, hay bị khô môi"></label>
+        <label class="field"><span>Insight</span>
+          <textarea name="ad_insight" rows="2" maxlength="500" placeholder="Để trống: Muse tự tìm insight chạm cảm xúc"></textarea></label>
+        <label class="field"><span>Lợi ích chính</span>
+          <textarea name="ad_benefits" rows="2" maxlength="500" placeholder="Lì 12 giờ, không khô môi, màu chuẩn dưới mọi ánh sáng"></textarea></label>
+        <div class="field-row">
+          <label class="field grow"><span>Ưu đãi</span>
+            <input name="ad_offer" maxlength="200" placeholder="Giảm 30% hôm nay, miễn phí ship"></label>
+          <label class="field grow"><span>Lời kêu gọi (CTA)</span>
+            <input name="ad_cta" maxlength="80" placeholder="Bấm Mua ngay"></label>
+        </div>
+        <div class="field"><span>Giọng điệu</span><div class="chips" id="ad-tone-chips"></div></div>
+        <div class="field"><span>Cấu trúc</span><div class="chips" id="ad-framework-chips"></div></div>
+        <div class="field-row">
+          <div class="field"><span>Độ dài</span><div class="chips" id="ad-seconds-chips"></div></div>
+          <div class="field"><span>Số phiên bản hook</span><div class="chips" id="ad-variant-chips"></div></div>
+        </div>
+        <span class="hint">Mỗi phiên bản một kiểu hook khác để chạy A/B.</span>
+        <p class="estimate" id="ad-estimate" aria-live="polite"></p>
+      </div>
+      <label class="field" id="idea-field"><span>Ý tưởng</span>
+        <textarea name="idea" rows="3" maxlength="3000" placeholder="Cô nhân viên văn phòng tình cờ gặp lại mối tình đầu trong một chiều mưa Sài Gòn…"></textarea></label>
+      <div class="field" id="script-field" hidden>
+        <span>Kịch bản <label class="file-link">mở file .txt<input type="file" id="script-file" accept=".txt,text/plain" hidden></label></span>
+        <textarea name="script_text" rows="9" placeholder="Tập 1&#10;Cảnh 1. Quán cà phê, sáng. Lan bước vào…&#10;LAN: Anh vẫn nhớ em à?"></textarea>
+        <span class="hint">Muse giữ nguyên tình tiết và lời thoại, chỉ chia cảnh và thêm góc máy. Ghi "Tập 1", "Tập 2"… để tách tập.</span>
+      </div>
+      <div class="field" id="genre-field"><span>Thể loại</span><div class="chips" id="genre-chips"></div></div>
+      <div class="field"><span>Phong cách</span><div class="chips" id="style-chips"></div></div>
+      <div class="field-row">
+        <div class="field"><span>Khung hình</span>
+          <div class="frames" id="film-frames" role="radiogroup" aria-label="Khung hình">
+            <button type="button" class="frame" role="radio" data-aspect="9:16" aria-checked="true"><i style="--w:12px;--h:21px"></i><span>Dọc</span></button>
+            <button type="button" class="frame" role="radio" data-aspect="16:9" aria-checked="false"><i style="--w:24px;--h:13.5px"></i><span>Ngang</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="length-block" id="length-block">
+        <div class="field"><span>Độ dài phim</span><div class="chips" id="length-chips"></div></div>
+        <label class="field small" id="minutes-field" hidden><span>Số phút</span>
+          <input type="number" name="minutes" min="1" max="300" value="15"></label>
+        <div class="field"><span>Chia tập</span><div class="chips" id="split-chips"></div></div>
+        <div class="field-row" id="custom-length" hidden>
+          <label class="field small"><span>Số tập</span><input type="number" name="episodes" min="1" max="60" value="3"></label>
+          <label class="field small"><span>Cảnh mỗi tập</span><input type="number" name="scenes" min="2" max="30" value="6"></label>
+        </div>
+        <ul class="estimate" id="length-estimate" aria-live="polite"></ul>
+        <details class="howto">
+          <summary>Cách tính</summary>
+          <ul>
+            <li>1 cảnh = 1 lần Muse dựng, dài tối đa 10 giây (sau khi cắt khung đứng và hoà tan còn khoảng 9,7 giây).</li>
+            <li>1 tập = 1 file video. Phim nhiều tập có thêm 1 file trọn bộ.</li>
+            <li>Tối đa 60 tập × 30 cảnh = 1.800 cảnh, khoảng 5 giờ phim. Cần dài hơn thì tách thành nhiều phim.</li>
+            <li>"Muse tự chia": Muse chọn số tập và số cảnh mỗi tập theo nhịp truyện, tổng vẫn đúng độ dài đã chọn.</li>
+            <li>Mỗi cảnh tốn 1 lượt video Muse. Hết lượt thì Studio tự nghỉ rồi chạy tiếp; tắt máy mở lại cũng chạy tiếp.</li>
+            <li>Viết kịch bản: Muse viết lần lượt từng tập. Bị ngắt giữa chừng thì bấm "Viết tiếp", không phải viết lại từ đầu.</li>
+          </ul>
+        </details>
+      </div>
+      <div class="field"><span>Học theo bộ mẫu</span><div class="chips" id="sample-chips"></div></div>
+      <div class="field"><span>Diễn viên</span><div class="cast-pick" id="cast-pick"></div></div>
+      <label class="check" id="follow-row" hidden><input type="checkbox" name="follow_samples">
+        <span>Làm theo từng cảnh mẫu: cảnh 1 quay giống đoạn mẫu 1, cảnh 2 giống đoạn 2… (góc máy, chuyển động, nhịp)</span></label>
+      <label class="check"><input type="checkbox" name="chain" checked>
+        <span>Liền mạch: cảnh sau bắt đầu từ khung cuối cảnh trước (chậm hơn, mượt hơn)</span></label>
+      <label class="check"><input type="checkbox" name="auto_render" checked>
+        <span>Tự dựng video ngay khi viết xong kịch bản</span></label>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" data-close>Huỷ</button>
+        <button type="submit" class="btn primary glow" id="film-submit">Viết kịch bản</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="sheet" id="char-dialog" aria-labelledby="char-dialog-title">
+    <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <form id="char-form" class="form">
+      <h2 id="char-dialog-title">Nhân vật mới</h2>
+      <label class="face-drop">
+        <input type="file" id="face-input" accept="image/*" multiple hidden>
+        <span class="face-slots" id="face-slots"></span>
+        <strong>Thêm 1-8 ảnh gương mặt</strong>
+        <span>Bấm để chọn, kéo ảnh vào đây hoặc dán (Ctrl+V). Rõ mặt, đủ sáng, nhiều góc càng tốt.</span>
+      </label>
+      <label class="field"><span>Tên</span><input name="name" required maxlength="40" placeholder="Lan"></label>
+      <label class="field"><span>Ngoại hình, trang phục</span>
+        <textarea name="description" rows="2" maxlength="400" placeholder="25 tuổi, tóc ngang vai, áo sơ mi trắng"></textarea></label>
+      <label class="field"><span>Giọng nói</span>
+        <input name="voice_desc" maxlength="200" placeholder="Giọng nữ trầm ấm, miền Bắc, nói chậm"></label>
+      <label class="field"><span>Giọng mẫu (tuỳ chọn, 5-20 giây)</span>
+        <input type="file" name="voice" id="voice-input" accept="audio/*" class="file-input"></label>
+      <label class="check"><input type="checkbox" name="consent" required>
+        <span>Đây là tôi, hoặc người trong ảnh đã đồng ý cho tôi dùng gương mặt.</span></label>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" data-close>Huỷ</button>
+        <button type="submit" class="btn primary glow">Tạo nhân vật</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="sheet" id="remake-dialog" aria-labelledby="remake-title">
+    <button type="button" class="dlg-x" data-close aria-label="Đóng"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <form id="remake-form" class="form">
+      <h2 id="remake-title">Tái tạo</h2>
+      <p class="estimate" id="remake-info"></p>
+      <div class="field"><span>Thay bằng nhân vật</span><div class="cast-pick" id="remake-cast"></div></div>
+      <label class="field"><span>Muốn đổi gì</span>
+        <textarea name="instruction" rows="3" maxlength="1200" placeholder="Thay cô gái bằng Lan, giữ nguyên bối cảnh. Đổi sản phẩm trên tay thành son kem đỏ."></textarea></label>
+      <label class="check"><input type="checkbox" name="keep_dialogue" checked><span>Giữ nguyên lời thoại và giọng của video mẫu</span></label>
+      <label class="check"><input type="checkbox" name="chain" checked><span>Liền mạch: đoạn sau nối từ khung cuối đoạn trước</span></label>
+      <p class="hint">Chỉ dùng video bạn có quyền sử dụng. Studio không sao chép chữ, logo hay hình mờ.</p>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" data-close>Huỷ</button>
+        <button type="submit" class="btn primary glow">Tái tạo</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>
