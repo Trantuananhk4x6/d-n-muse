@@ -173,9 +173,13 @@ def is_weak(summary: dict) -> bool:
 
 
 def weak_clip(clip: Path) -> bool:
-    """True when the clip's face sidecar marks it weak (missing or unreadable -> False)."""
+    """True when the clip's face sidecar marks it weak (missing, unreadable or older than the
+    clip, i.e. written for an earlier render while faceqc is now down -> False)."""
+    sidecar = Path(clip).with_suffix(".face.json")
     try:
-        data = json.loads(Path(clip).with_suffix(".face.json").read_text(encoding="utf-8"))
+        if sidecar.stat().st_mtime < Path(clip).stat().st_mtime:
+            return False
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return bool(data.get("weak")) if isinstance(data, dict) else False

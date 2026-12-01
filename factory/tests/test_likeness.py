@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -68,11 +69,16 @@ class DriftTest(unittest.TestCase):
     def test_weak_clip_reads_the_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             clip = Path(tmp) / "t01-s000001.mp4"
+            clip.write_bytes(b"mp4")
+            os.utime(clip, (1000, 1000))
             self.assertFalse(likeness.weak_clip(clip))                    # no sidecar
-            clip.with_suffix(".face.json").write_text("not json", encoding="utf-8")
+            sidecar = clip.with_suffix(".face.json")
+            sidecar.write_text("not json", encoding="utf-8")
             self.assertFalse(likeness.weak_clip(clip))
-            clip.with_suffix(".face.json").write_text(json.dumps({"weak": True}), encoding="utf-8")
+            sidecar.write_text(json.dumps({"weak": True}), encoding="utf-8")
             self.assertTrue(likeness.weak_clip(clip))
+            os.utime(clip, (sidecar.stat().st_mtime + 60,) * 2)           # re-rendered since: stale
+            self.assertFalse(likeness.weak_clip(clip))
 
 
 class SidecarTest(unittest.TestCase):

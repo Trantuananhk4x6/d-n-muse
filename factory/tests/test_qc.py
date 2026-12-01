@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -142,6 +143,20 @@ class QcTest(unittest.TestCase):
         self.assertEqual(analyse(clip)["cuts"], 2)
         with self.assertRaisesRegex(ValueError, "nhảy hình"):
             check(clip)
+
+    def test_soft_flaw_rejects_once_then_keeps_the_clip_flagged(self) -> None:
+        """Noise/flicker/cut limits are uncalibrated on real Muse clips: re-render a job once,
+        then keep it (quota) but flag it so the next scene does not chain from it."""
+        clip = self._cuts(3)
+        self.assertFalse(qc.flawed_clip(clip))
+        with self.assertRaisesRegex(ValueError, "nhảy hình"):
+            check(clip)                                    # first render of the job: rejected
+        info = check(clip)                                 # the re-render has the same flaw: kept
+        self.assertGreater(info.seconds, 2.0)
+        self.assertTrue(qc.flawed_clip(clip))
+        sidecar = clip.with_suffix(".qc.json")
+        os.utime(clip, (sidecar.stat().st_mtime + 60,) * 2)  # re-rendered again since: sidecar stale
+        self.assertFalse(qc.flawed_clip(clip))
 
     def test_missing_filters_skip_the_new_metrics(self) -> None:
         clip = self.path("ok2.mp4")

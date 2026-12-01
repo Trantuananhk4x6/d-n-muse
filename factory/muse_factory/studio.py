@@ -351,7 +351,7 @@ class Studio:
                 self.capacity()
                 out = Runner(self.s, self.client, store, batch, refs_dir, log=say, verify=self.verify,
                              sleep=stop.wait, slots=self.slots, should_stop=stop.is_set, hold=self._hold,
-                             chain_ok=lambda clip: not likeness.weak_clip(clip)).run()
+                             chain_ok=lambda clip: not (likeness.weak_clip(clip) or qc.flawed_clip(clip))).run()
                 write_report(self.s, store, batch)
                 if out.interrupted or out.fatal:
                     break

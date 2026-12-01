@@ -13,6 +13,7 @@ missing come back as None and never reject.
 
 from __future__ import annotations
 
+import json
 import re
 import statistics
 import subprocess
@@ -32,6 +33,7 @@ CUT_LIMIT = 1         # hard cuts tolerated inside one clip (quota is precious);
 CUT_SCORE = 10.0      # scdet threshold (0-100); ffmpeg's default
 EDGE_SECONDS = 0.3    # cuts this close to the start/end are encoder hiccups, not jumps
 DARK_LUMA = 20.0      # frames darker than this are fades/black, not flicker
+MAX_SOFT_REJECTS = 1  # noise/flicker/cut re-renders per job (<job>.qc.json); then keep it, flagged
 
 
 def _intervals(starts: list[float], ends: list[float], total: float) -> float:
@@ -141,11 +143,47 @@ def check(path: Path, min_seconds: float = 2.0) -> VideoInfo:
         raise ValueError("gần như toàn màn hình đen")
     if report["frozen_ratio"] > FROZEN_LIMIT:
         raise ValueError("gần như đứng hình, không chuyển động")
-    if report["noise"] is not None and report["noise"] > NOISE_LIMIT:
-        raise ValueError("hình bị nhiễu/rè")
-    if report["flicker"] is not None and report["flicker"] > FLICKER_LIMIT:
-        raise ValueError("hình nhấp nháy")
-    if report["cuts"] is not None and report["cuts"] > CUT_LIMIT:
-        raise ValueError("cảnh bị cắt/nhảy hình giữa chừng")
+    flaw = soft_flaw(report)
+    sidecar = path.with_suffix(".qc.json")
+    rejected = _rejected(sidecar)
+    reject = flaw is not None and rejected < MAX_SOFT_REJECTS
+    try:
+        sidecar.write_text(json.dumps({"rejected": rejected + (1 if reject else 0), "flaw": flaw,
+                                       "noise": report["noise"], "flicker": report["flicker"],
+                                       "cuts": report["cuts"]}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    if reject:
+        raise ValueError(flaw)
     return VideoInfo(seconds=report["seconds"], width=report["width"], height=report["height"],
                      has_audio=report["has_audio"], fps=report["fps"])
+
+
+def soft_flaw(report: dict) -> str | None:
+    """Vietnamese reason for noise / flicker / inner cuts, or None. These limits come from
+    synthetic clips, so they re-render a job at most MAX_SOFT_REJECTS times (quota)."""
+    if report.get("noise") is not None and report["noise"] > NOISE_LIMIT:
+        return "hình bị nhiễu/rè"
+    if report.get("flicker") is not None and report["flicker"] > FLICKER_LIMIT:
+        return "hình nhấp nháy"
+    if report.get("cuts") is not None and report["cuts"] > CUT_LIMIT:
+        return "cảnh bị cắt/nhảy hình giữa chừng"
+    return None
+
+
+def _rejected(sidecar: Path) -> int:
+    try:
+        return int(json.loads(sidecar.read_text(encoding="utf-8")).get("rejected") or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0
+
+
+def flawed_clip(clip: Path) -> bool:
+    """True when a kept clip still has a noise/flicker/cut flaw (its sidecar is current)."""
+    sidecar = Path(clip).with_suffix(".qc.json")
+    try:
+        if sidecar.stat().st_mtime < Path(clip).stat().st_mtime:
+            return False   # written for an earlier render of this job
+        return bool(json.loads(sidecar.read_text(encoding="utf-8")).get("flaw"))
+    except (OSError, ValueError, AttributeError):
+        return False
