@@ -59,6 +59,10 @@ class MuseClient:
         return self._request("POST", "/admin/accounts",
                              {"cookie_header": cookie_header, "label": label})
 
+    def set_account_enabled(self, account_id: str, enabled: bool) -> dict:
+        return self._request("PATCH", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}",
+                             {"enabled": enabled})
+
     def delete_account(self, account_id: str) -> dict:
         return self._request("DELETE", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}")
 

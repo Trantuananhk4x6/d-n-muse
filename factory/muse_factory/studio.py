@@ -31,6 +31,7 @@ from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .claude import ClaudeWriter
+from .quota_guard import QuotaGuard
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
 from .errors import FactoryError, Verdict, classify, vi_reason
@@ -131,6 +132,9 @@ class Studio:
         self.songs = MusicLibrary(settings.output_dir)
         self.chores: dict[str, threading.Thread] = {}  # sheet / script writers
         self.claude = ClaudeWriter(settings.output_dir / "claude.json")  # optional script writer
+        # an account out of video quota is parked alone; the others keep rendering
+        self.guard = QuotaGuard(self.client, settings.output_dir / "tam-nghi.json",
+                                lambda a, now: account_health(a, now), settings.quota_wait)
         self.client.writer = self.slow.writer = self.claude
         self.revived: dict[tuple[str, str], int] = {}   # (batch, job) -> automatic re-render rounds
 
@@ -146,6 +150,8 @@ class Studio:
         minute). Sending more than the accounts can take only makes Muse queue and time out."""
         stamp, cached = self._capacity
         if time.time() - stamp > 60:
+            if self.guard.wake():                      # a parked account got its quota back
+                self._alerts = (0.0, [])
             try:
                 stats = (self.status.accounts().get("stats") or {})
                 count = int(stats.get("healthy") or stats.get("enabled") or 0) or int(self.status.ready().get("accounts") or 0)
@@ -155,6 +161,14 @@ class Studio:
             self._capacity = (time.time(), cached)
             self.slots.limit = cached
         return cached
+
+    def _quota_wait(self, _message: str) -> float:
+        """A job came back "out of quota": park the empty account(s), recount slots, and tell
+        the runner how long to wait (a minute while another account can still render)."""
+        wait = self.guard.sweep()
+        self._capacity = (0.0, self._capacity[1])
+        self._alerts = (0.0, [])
+        return wait
 
     def _hold(self) -> bool:
         """Runner asks before submitting a video: hold while a chat/image job waits for an account."""
@@ -401,7 +415,8 @@ class Studio:
                 self.capacity()
                 out = Runner(self.s, self.client, store, batch, refs_dir, log=say, verify=self.verify,
                              sleep=stop.wait, slots=self.slots, should_stop=stop.is_set, hold=self._hold,
-                             chain_ok=lambda clip: not (likeness.weak_clip(clip) or qc.flawed_clip(clip))).run()
+                             chain_ok=lambda clip: not (likeness.weak_clip(clip) or qc.flawed_clip(clip)),
+                             quota_wait=self._quota_wait).run()
                 write_report(self.s, store, batch)
                 if out.interrupted or out.fatal:
                     break
@@ -1147,6 +1162,7 @@ class Studio:
     def accounts(self) -> dict:
         data = self.client.accounts()
         out = []
+        parked = self.guard.parked()
         for a in data.get("accounts") or []:
             quota = a.get("quota") or {}
             out.append({
@@ -1156,7 +1172,8 @@ class Studio:
                 "essential_ok": a.get("essential_ok", False),
                 "plan": _vi_plan(quota.get("plan")), "used": quota.get("weekly_used_pct"),
                 "reset": _vi_date(quota.get("weekly_reset")),
-                "health": account_health(a),
+                "health": (_parked_health(parked[a["id"]]) if a.get("id") in parked and not a.get("enabled", True)
+                           else account_health(a)),
             })
         # every healthy account renders at once; shown so people can see the parallel speed-up
         speed = {"running": self.slots.used, "capacity": self.capacity(),
@@ -1195,8 +1212,10 @@ class Studio:
         except ApiError:
             return cached
         alerts = []
+        parked = self.guard.parked()
         for a in data.get("accounts") or []:
-            health = account_health(a)
+            health = (_parked_health(parked[a["id"]]) if a.get("id") in parked and not a.get("enabled", True)
+                      else account_health(a))
             if health["state"] in ("broken", "limit"):
                 alerts.append({"id": a.get("id"), "label": a.get("label") or a.get("id"), "state": health["state"],
                                "status": health["label"], "reason": health["reason"]})
@@ -2256,6 +2275,12 @@ _NOTE_PREFIX = re.compile(r"^(任务异常|代理异常|助手超时|保活未�
 
 def _when(ts: float) -> str:
     return time.strftime("%H:%M %d/%m", time.localtime(ts))
+
+
+def _parked_health(until: float) -> dict:
+    return {"state": "limit", "label": "Tạm nghỉ",
+            "reason": f"Hết lượt tạo video nên Studio tạm tắt tài khoản này, tự bật lại lúc {_when(until)}. "
+                      "Các tài khoản khác vẫn dựng bình thường."}
 
 
 def account_health(a: dict, now: float | None = None) -> dict:

@@ -79,6 +79,27 @@ class RunnerTest(unittest.TestCase):
         report = write_report(self.settings, self.store, "b").read_text(encoding="utf-8-sig")
         self.assertIn("REFUSE this", report)
 
+    def test_quota_wait_comes_from_the_hook(self) -> None:
+        """Out of quota: Studio parks only the empty account, so the job retries after the
+        hook's short wait instead of settings.quota_wait (600 s here); still not charged."""
+        asked: list[str] = []
+
+        def short(message: str) -> float:
+            asked.append(message)
+            return 60.0
+        with FakeMuse() as fake:
+            s = replace(self.settings, server=fake.url)
+            self.store.sync("b", [spec("d", "QUOTA bird")])
+            start = self.time.now
+            out = Runner(s, MuseClient(s.server, s.api_key), self.store, "b", refs_dir=Path(self.tmp.name),
+                         log=self.logs.append, verify=ok_video, clock=self.time.clock, sleep=self.time.sleep,
+                         quota_wait=short).run()
+        self.assertEqual(out.counts["done"], 1)
+        self.assertEqual(len(asked), 1)
+        self.assertLess(self.time.now - start, 600)
+        self.assertEqual(self.store.rows("b")[0].attempts, 1)
+        self.assertTrue(any("chạy tiếp bằng tài khoản khác" in m for m in self.logs))
+
     def test_drifted_clip_is_not_chained_from(self) -> None:
         """A previous clip flagged by chain_ok (faces drifted) hands no last frame on: the
         next scene drops the continuity sentence and starts from the character photos."""

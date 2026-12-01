@@ -83,8 +83,11 @@ class Runner:
                  slots: Slots | None = None,
                  should_stop: Callable[[], bool] = lambda: False,
                  hold: Callable[[], bool] = lambda: False,
-                 chain_ok: Callable[[Path], bool] = lambda clip: True):
+                 chain_ok: Callable[[Path], bool] = lambda clip: True,
+                 quota_wait: Callable[[str], float] | None = None):
         self.s = settings
+        # out of quota -> seconds to wait; Studio parks only the empty account and retries soon
+        self.quota_wait = quota_wait or (lambda _message: settings.quota_wait)
         self.chain_ok = chain_ok  # False for a clip whose faces drifted: don't hand its last frame on
         self.hold = hold  # True while a script/image job needs the Muse account: submit nothing new
         self.client = client
@@ -283,9 +286,12 @@ class Runner:
             self.store.mark_retry(self.batch, row.job_id, message, 0, attempts=kept)
             self.log(f"✗ DỪNG CẢ LÔ: {message}")
         elif verdict is Verdict.WAIT_QUOTA:
-            self.pause_until = now + self.s.quota_wait
+            wait = self.quota_wait(message)
+            self.pause_until = now + wait
             self.store.mark_retry(self.batch, row.job_id, message, self.pause_until, attempts=kept)
-            self.log(f"! Hết lượt/giới hạn — tạm nghỉ {int(self.s.quota_wait // 60)} phút: {message}")
+            self.log(f"! Một tài khoản hết lượt: tạm nghỉ tài khoản đó, chạy tiếp bằng tài khoản khác sau "
+                     f"{int(wait)} giây" if wait < self.s.quota_wait else
+                     f"! Hết lượt/giới hạn — tạm nghỉ {int(wait // 60)} phút: {message}")
         elif verdict is Verdict.REJECTED and is_refusal(message) and attempt < self.s.max_attempts:
             # Muse refused the content: the next try sends a softened prompt (see _prompt)
             self.store.mark_retry(self.batch, row.job_id, message, now, attempts=attempt)
