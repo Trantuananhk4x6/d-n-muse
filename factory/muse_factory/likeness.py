@@ -35,6 +35,9 @@ SAME_PERSON = 0.36     # SFace cosine: same person at or above this (OpenCV's ca
 REJECT_BELOW = 0.18    # a clip whose typical face scores below this is clearly someone else
 MAX_REJECTS = 1        # re-render a job at most this many times for its face (quota)
 MIN_FACES = 4          # need this many large faces before judging (wide shots pass)
+DRIFT_REJECT = 0.15    # first-half minus second-half score: the face turned into someone else
+SWAP_TAIL = REJECT_BELOW + 0.04  # ... and the last third no longer resembles the character
+WEAK_BELOW = 0.24      # passing clips below this (or drifting) are marked weak: never chain from them
 FPS = 2.0              # frames sampled per second of clip
 MIN_FACE_PX = 80       # faces smaller than this are too small to judge
 SCAN_SIDE = 1920       # images are shrunk to this before scoring: enough to keep the faces of a 16:9
@@ -133,13 +136,32 @@ def _exists(lib: Library, cid: str) -> bool:
         return False
 
 
+def _median(values: list[float]) -> float | None:
+    values = sorted(values)
+    return values[len(values) // 2] if values else None
+
+
 def summarise(result: dict) -> dict:
-    """Per-clip numbers: typical (median) and low (20th percentile) best score over large faces."""
-    scores = sorted(f["score"] for f in result.get("faces") or [])
+    """Per-clip numbers: typical (median) and low (20th percentile) best score over large faces,
+    plus `drift` (first-half minus second-half median of per-frame scores; None with < 2 frames
+    in a half) and `tail` (median of the last third of frames) to catch a mid-clip face swap."""
+    faces = result.get("faces") or []
+    scores = sorted(f["score"] for f in faces)
     if not scores:
-        return {"faces": 0, "median": None, "low": None}
+        return {"faces": 0, "median": None, "low": None, "drift": None, "tail": None}
+    per_frame: dict[int, float] = {}
+    for i, f in enumerate(faces):
+        frame = int(f.get("frame", i))
+        per_frame[frame] = max(per_frame.get(frame, -1.0), float(f["score"]))
+    series = [per_frame[k] for k in sorted(per_frame)]
+    half = len(series) // 2
+    first, second = series[:half], series[half:]
+    drift = (round(_median(first) - _median(second), 3)  # type: ignore[operator]
+             if len(first) >= 2 and len(second) >= 2 else None)
+    tail = _median(series[-max(1, len(series) // 3):])
     return {"faces": len(scores), "median": scores[len(scores) // 2],
-            "low": scores[int(len(scores) * 0.2)], "refs": result.get("refs") or {}}
+            "low": scores[int(len(scores) * 0.2)], "drift": drift, "tail": tail,
+            "refs": result.get("refs") or {}}
 
 
 def judge(summary: dict, rejected: int = 0) -> str | None:
@@ -148,7 +170,31 @@ def judge(summary: dict, rejected: int = 0) -> str | None:
         return None
     if summary["median"] < REJECT_BELOW:
         return f"mặt nhân vật không giống ảnh gốc (điểm {summary['median']:.2f}), dựng lại"
+    drift, tail = summary.get("drift"), summary.get("tail")
+    if drift is not None and tail is not None and drift >= DRIFT_REJECT and tail < SWAP_TAIL:
+        return f"mặt nhân vật bị đổi giữa cảnh (điểm {tail + drift:.2f} → {tail:.2f}), dựng lại"
     return None
+
+
+def is_weak(summary: dict) -> bool:
+    """A passing clip whose face is doubtful: low typical score or drifting during the clip."""
+    if summary["faces"] < MIN_FACES or summary["median"] is None:
+        return False
+    drift = summary.get("drift")
+    return summary["median"] < WEAK_BELOW or (drift is not None and drift >= DRIFT_REJECT)
+
+
+def weak_clip(clip: Path) -> bool:
+    """True when the clip's face sidecar marks it weak (missing, unreadable or older than the
+    clip, i.e. written for an earlier render while faceqc is now down -> False)."""
+    sidecar = Path(clip).with_suffix(".face.json")
+    try:
+        if sidecar.stat().st_mtime < Path(clip).stat().st_mtime:
+            return False
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool(data.get("weak")) if isinstance(data, dict) else False
 
 
 def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
@@ -181,6 +227,7 @@ def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
     summary = {**summarise(result), "people": sorted(people), "checked": time.time()}
     reason = judge(summary, rejected)
     summary["rejected"] = rejected + (1 if reason else 0)
+    summary["weak"] = not reason and is_weak(summary)
     sidecar.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     if reason:
         raise ValueError(reason)

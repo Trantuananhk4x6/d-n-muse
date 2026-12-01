@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from muse_factory import likeness
 from muse_factory.characters import new_character
@@ -38,6 +40,93 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(likeness.judge(likeness.summarise({"faces": [{"score": 0.1}] * 3})))  # too few faces
         self.assertIsNone(likeness.judge(likeness.summarise({"faces": [{"score": 0.3}] * 8})))
         self.assertEqual(likeness.summarise({"faces": []})["median"], None)
+
+
+class DriftTest(unittest.TestCase):
+    def test_mid_clip_swap_is_judged(self) -> None:
+        s = likeness.summarise({"faces": [{"frame": i, "score": x}
+                                          for i, x in enumerate([0.42] * 4 + [0.12] * 4)]})
+        self.assertEqual((s["median"], s["drift"], s["tail"]), (0.42, 0.3, 0.12))
+        self.assertIn("đổi giữa cảnh", likeness.judge(s))
+        self.assertIsNone(likeness.judge(s, rejected=1))
+        self.assertTrue(likeness.is_weak(s))
+
+    def test_best_face_per_frame_and_short_halves(self) -> None:
+        faces = [{"frame": 0, "score": 0.1}, {"frame": 0, "score": 0.4}, {"frame": 1, "score": 0.4}]
+        s = likeness.summarise({"faces": faces})
+        self.assertIsNone(s["drift"])                      # one frame per half is too little
+        self.assertEqual(s["tail"], 0.4)
+
+    def test_steady_and_low_faces(self) -> None:
+        good = likeness.summarise({"faces": [{"frame": i, "score": 0.42} for i in range(8)]})
+        self.assertEqual(good["drift"], 0.0)
+        self.assertIsNone(likeness.judge(good))
+        self.assertFalse(likeness.is_weak(good))
+        low = likeness.summarise({"faces": [{"frame": i, "score": 0.2} for i in range(8)]})
+        self.assertIsNone(likeness.judge(low))
+        self.assertTrue(likeness.is_weak(low))
+
+    def test_weak_clip_reads_the_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "t01-s000001.mp4"
+            clip.write_bytes(b"mp4")
+            os.utime(clip, (1000, 1000))
+            self.assertFalse(likeness.weak_clip(clip))                    # no sidecar
+            sidecar = clip.with_suffix(".face.json")
+            sidecar.write_text("not json", encoding="utf-8")
+            self.assertFalse(likeness.weak_clip(clip))
+            sidecar.write_text(json.dumps({"weak": True}), encoding="utf-8")
+            self.assertTrue(likeness.weak_clip(clip))
+            os.utime(clip, (sidecar.stat().st_mtime + 60,) * 2)           # re-rendered since: stale
+            self.assertFalse(likeness.weak_clip(clip))
+
+
+class SidecarTest(unittest.TestCase):
+    """check_clip end to end with frame sampling stubbed out (no ffmpeg needed)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lib = Library(Settings(api_key="k", output_dir=root / "out", db_path=root / "out" / "f.db"))
+        lan = new_character(self.lib, "Lan", "", [(b"jpg", ".jpg")])
+        film = new_film(self.lib, {"title": "Hẹn", "cast": [lan["id"]], "episodes": 1, "scenes": 1})
+        ep = clean_episode({"title": "A", "scenes": [{"shot": "Lan cười", "characters": ["Lan"]}]},
+                           {"lan": "Lan"}, 1)
+        self.lib.update_film(film["id"], episodes=[ep], script_status="ready")
+        clips = root / "out" / f"phim-{film['id']}" / "clips"
+        clips.mkdir(parents=True)
+        self.clip = clips / f"t01-{ep['scenes'][0]['id']}.mp4"
+        self.clip.write_bytes(b"mp4")
+        patch = mock.patch.object(likeness, "sample_frames",
+                                  lambda clip, folder, **kw: [Path(folder) / f"f{i:03d}.jpg" for i in range(8)])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def side(self) -> dict:
+        return json.loads(self.clip.with_suffix(".face.json").read_text(encoding="utf-8"))
+
+    def test_swap_rejected_once_then_kept_as_weak(self) -> None:
+        qc = FakeQC([0.42] * 4 + [0.12] * 4)
+        with self.assertRaises(ValueError) as err:
+            likeness.check_clip(self.lib, qc, self.clip)
+        self.assertIn("đổi giữa cảnh", str(err.exception))
+        self.assertEqual((self.side()["rejected"], self.side()["weak"]), (1, False))
+        out = likeness.check_clip(self.lib, qc, self.clip)               # budget used: kept, flagged
+        self.assertEqual((out["rejected"], out["weak"]), (1, True))
+        self.assertTrue(likeness.weak_clip(self.clip))
+
+    def test_steady_good_face_is_not_weak(self) -> None:
+        out = likeness.check_clip(self.lib, FakeQC([0.42] * 8), self.clip)
+        self.assertEqual((out["weak"], out["median"], out["rejected"]), (False, 0.42, 0))
+        self.assertFalse(likeness.weak_clip(self.clip))
+
+    def test_low_but_passing_face_is_weak(self) -> None:
+        out = likeness.check_clip(self.lib, FakeQC([0.2] * 8), self.clip)
+        self.assertEqual((out["weak"], out["rejected"]), (True, 0))
+        self.assertTrue(likeness.weak_clip(self.clip))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")

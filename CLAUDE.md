@@ -58,7 +58,9 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - `ads.py` ad mode: `clean_brief`, `write_ads` (one episode per hook variant, scene `beat`/`product`),
   `product_lines` (product photo lock); film kind "ad", post `cta_card` -> `media.finish_video(cta=...)`
 - `qc.py` clip QC + `likeness.py` face score (`Studio._verify` = `qc.check` then `likeness.check_clip`): black/frozen/too-short
-  or face median < `REJECT_BELOW` (once per job, `<job>.face.json`) -> ValueError -> re-render; scores come from the
+  /noise (`NOISE_LIMIT`)/flicker/>1 inner cut, or face median < `REJECT_BELOW` or mid-clip swap (`drift`/`tail`)
+  (once per job, `<job>.face.json`, `weak` flag) -> ValueError -> re-render; `Runner(chain_ok=)` never chains
+  from a `likeness.weak_clip` (next scene re-anchors on photos); cached last frames refresh when the clip is newer; scores come from the
   `faceqc` container (backend/faceqc, OpenCV YuNet+SFace on CPU, 127.0.0.1:18630); skipped when it is down
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC

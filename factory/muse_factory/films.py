@@ -718,7 +718,7 @@ def scene_specs(lib: Library, film: dict, samples: SampleLibrary | None = None) 
                           after=prev if chain else wait, chain=chain)
             specs.append(JobSpec(job_id=job, prompt=prompt, group=f"tap{e_no:02d}", order=s_no, **common))
             body, sep, rules = prompt.rpartition("\n\n")   # take note before the hard-constraints paragraph
-            for n, take in enumerate(scene.get("takes") or [], start=2):
+            for n, take in enumerate(scene.get("takes") or [], start=2):   # not k: k counts scenes
                 note = f" PHIÊN BẢN {n}: cùng nội dung, diễn xuất và góc máy khác một chút."
                 specs.append(JobSpec(job_id=take, order=s_no, group="",
                                      prompt=(body + note + sep + rules) if sep else prompt + note, **common))
