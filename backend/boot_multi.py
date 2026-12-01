@@ -18,7 +18,11 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/app")
+# Docker copies this file into /app next to app.py; a native run (start-native.bat) keeps it beside
+# the ./muse2api clone instead.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_APP_DIR = "/app" if os.path.isfile("/app/app.py") else os.path.join(_HERE, "muse2api")
+sys.path.insert(0, _APP_DIR)
 
 import uvicorn  # noqa: E402
 
@@ -130,4 +134,7 @@ if PER_ACCOUNT > 1:
     print(f"[boot_multi] {PER_ACCOUNT} parallel jobs per Muse account", flush=True)
 
 if __name__ == "__main__":
-    uvicorn.run(muse2api.app, host="0.0.0.0", port=18610)
+    # Docker: 0.0.0.0 inside the container (compose publishes 127.0.0.1 only). Native: loopback only,
+    # because /v1/media needs no key.
+    uvicorn.run(muse2api.app, host=os.environ.get("MUSE2API_BIND", "0.0.0.0"),
+                port=int(os.environ.get("MUSE2API_PORT", "18610")))
