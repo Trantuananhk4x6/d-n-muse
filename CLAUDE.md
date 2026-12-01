@@ -119,7 +119,8 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Store.sync(keep_done=True) for films: edited finished scenes become "stale"; only `redo` re-renders.
 - Python 3.11+, **stdlib only**, type hints, `from __future__ import annotations`.
 - User-facing text in Vietnamese; code, identifiers, comments in English.
-- Never charge an attempt for quota waits, server-down or lost tasks; never re-render a `done` job
+- Never charge an attempt for quota waits, server-down, lost tasks, a busy server (`errors.is_busy`) or a task
+  still "queued" on muse2api (the runner waits, `QUEUE_LIMIT`; job_timeout counts only after `queue_elapsed`); never re-render a `done` job
   unless its `spec_hash` changed. Add a test in `test_runner.py` for any new state transition.
 - New upstream error text → add pattern to `errors.py` + a case in `test_jobs.ClassifyTest`.
 - UI changes: follow the `studio-check` skill (sandboxed Studio preview, never the real muse2api port).

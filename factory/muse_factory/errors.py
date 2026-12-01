@@ -64,6 +64,14 @@ def vi_reason(message: str) -> str:
     return (bare or "Lỗi không rõ")[:250]
 
 
+_BUSY = re.compile(r"排队时限|排队超时|等待空闲账号|繁忙")
+
+
+def is_busy(message: str | None) -> bool:
+    """The server never got to the job (queue timeout, no free account): not the job's fault."""
+    return bool(_BUSY.search(message or ""))
+
+
 def is_transient(exc: Exception) -> bool:
     """Worth retrying the same request a bit later (overload, timeout, network)."""
     status = getattr(exc, "status", None)

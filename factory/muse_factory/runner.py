@@ -13,13 +13,14 @@ from typing import Callable
 
 from .client import ApiError, MuseClient, reference_for_api
 from .config import Settings
-from .errors import FactoryError, Verdict, classify
+from .errors import FactoryError, Verdict, classify, is_busy
 from .heal import is_refusal, soften
 from .media import VideoInfo, join_clips, last_frame, probe, tail_clip
 from .store import DONE, PENDING, RUNNING, JobRow, Store
 
 Log = Callable[[str], None]
 SERVER_DOWN_WAIT = 60.0
+QUEUE_LIMIT = 3600.0   # muse2api fails a task still queued after its queue_timeout (3600 s) itself
 MAX_BACKOFF = 900.0
 
 
@@ -222,11 +223,20 @@ class Runner:
             return
 
         status = str(task.get("status") or "")
+        elapsed = self.clock() - row.submitted_at if row.submitted_at else 0.0
+        queued = task.get("queue_elapsed")
+        running = elapsed - (float(queued) if isinstance(queued, (int, float)) else 0.0)
         if status == "completed":
             self._collect(row, task)
         elif status == "failed":
-            self._on_error(row, str(task.get("error") or "Muse báo lỗi không rõ"), row.attempts)
-        elif row.submitted_at and self.clock() - row.submitted_at > self.s.job_timeout:
+            error = str(task.get("error") or "Muse báo lỗi không rõ")
+            self._on_error(row, error, row.attempts, count=not is_busy(error))
+        elif status == "queued":
+            # still waiting for a free account on the server: re-sending would only queue a duplicate,
+            # and it is not this job's attempt; muse2api fails it after its own queue timeout
+            if elapsed > self.s.job_timeout + QUEUE_LIMIT:
+                self._on_error(row, f"nằm hàng đợi server quá {int(elapsed // 60)} phút", row.attempts, count=False)
+        elif running > self.s.job_timeout:
             self._on_error(row, f"quá {int(self.s.job_timeout)}s chưa xong", row.attempts)
 
     def _collect(self, row: JobRow, task: dict) -> None:

@@ -188,6 +188,21 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(len(fake.created), 1)
         self.assertEqual(out.counts["done"], 1)
 
+    def test_queued_on_server_waits_without_resending_or_charging(self) -> None:
+        # 6 polls x 600 s queued = an hour waiting for a free account: past job_timeout (1800 s), but
+        # the job never started, so it is neither re-sent (a duplicate in Muse's queue) nor charged
+        with FakeMuse(polls_to_finish=1, queued_polls=6) as fake:
+            out = self.run_batch(fake, [spec("a", "STUCK in queue")], poll_interval=600, job_timeout=1800)
+            self.assertEqual(len(fake.created), 1)
+        self.assertEqual(out.counts["done"], 1)
+        self.assertEqual(self.store.rows("b")[0].attempts, 1)
+
+    def test_busy_server_failure_is_not_charged(self) -> None:
+        with FakeMuse(polls_to_finish=1) as fake:
+            out = self.run_batch(fake, [spec("a", "BUSY then fine")], max_attempts=1)
+            self.assertEqual(len(fake.created), 2)        # sent again even with a single attempt allowed
+        self.assertEqual(out.counts["done"], 1)
+
     def test_local_reference_image_sent_as_data_url(self) -> None:
         img = Path(self.tmp.name) / "p.png"
         img.write_bytes(b"\x89PNG fake")

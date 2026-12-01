@@ -5,6 +5,8 @@
   FLAKY   -> first task fails with a timeout, next one succeeds
   QUOTA   -> first task fails with "out of quota", next one succeeds
   LOST    -> first poll returns 404 (server forgot the task)
+  STUCK   -> stays "queued" (no free account) for `queued_polls` polls, then renders
+  BUSY    -> first task fails with "no free account" (server busy), next one succeeds
   anything else -> completes after `polls_to_finish` polls
 """
 
@@ -18,8 +20,9 @@ MP4 = b"\x00\x00\x00\x18ftypmp42fake-video-bytes"
 
 
 class FakeMuse:
-    def __init__(self, polls_to_finish: int = 2, api_key: str = "k"):
+    def __init__(self, polls_to_finish: int = 2, api_key: str = "k", queued_polls: int = 0):
         self.polls_to_finish = polls_to_finish
+        self.queued_polls = queued_polls
         self.api_key = api_key
         self.tasks: dict[str, dict] = {}
         self.created: list[dict] = []
@@ -82,7 +85,10 @@ class FakeMuse:
                             del fake.tasks[tid]
                             return self._send(404, {"detail": "task 不存在"})
                         task["polls"] += 1
-                        if task["polls"] >= fake.polls_to_finish:
+                        if "STUCK" in task["prompt"] and task["polls"] <= fake.queued_polls:
+                            return self._send(200, {"id": tid, "status": "queued", "progress": 10,
+                                                    "queue_elapsed": task["polls"] * 600.0})
+                        if task["polls"] >= fake.polls_to_finish + (fake.queued_polls if "STUCK" in task["prompt"] else 0):
                             task.update(task.pop("final"))
                         return self._send(200, {k: v for k, v in task.items() if k != "final"})
                 return self._send(404, {"detail": "not found"})
@@ -103,6 +109,8 @@ class FakeMuse:
                         final = {"status": "failed", "error": "模型未生成媒体，仅返回文本: không làm được"}
                     elif fake._first("FLAKY", prompt):
                         final = {"status": "failed", "error": "等待生成超时，未出现新的生成结果"}
+                    elif fake._first("BUSY", prompt):
+                        final = {"status": "failed", "error": "等待空闲账号超时，当前所有账号均处于繁忙中"}
                     elif fake._first("QUOTA", prompt):
                         final = {"status": "failed", "error": "账号额度不足"}
                     else:
