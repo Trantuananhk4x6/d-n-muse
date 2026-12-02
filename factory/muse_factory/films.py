@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import identity, kinds
+from . import identity, kinds, scoring
 from .characters import FACE_REFS, face_refs, image_count, lock_block, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
@@ -40,7 +40,7 @@ STYLES = {
 }
 # one colour grade per film keeps every clip looking like the same movie
 GRADES = {
-    "dien-anh": "màu điện ảnh teal-orange nhẹ, tương phản mềm, da người ấm tự nhiên, hạt phim nhẹ",
+    "dien-anh": "màu điện ảnh teal-orange nhẹ, tương phản mềm, da người ấm tự nhiên, hình sạch không nhiễu hạt",
     "phim-ngan-doc": "màu tươi sáng sạch, da người hồng hào, tương phản vừa, độ nét cao",
     "hoat-hinh-3d": "màu hoạt hình 3D tươi, ánh sáng mềm, bóng đổ dịu",
     "anime": "màu anime sáng, viền rõ, bầu trời xanh trong",
@@ -48,7 +48,7 @@ GRADES = {
     "quang-cao": "màu quảng cáo cao cấp, trắng sạch, sản phẩm sáng nổi bật, phản chiếu tinh tế",
 }
 POST_DEFAULTS = {"transition": "auto", "subtitles": "burn", "title_card": True, "upscale": True,  # 1080p by default
-                 "music": None, "music_db": -20}
+                 "music": None, "music_db": -20, "look": "dien-anh"}   # media.LOOKS: one grade for the film
 SMOOTH = ("CHUYỂN ĐỘNG: một hành động chính diễn trọn từ đầu đến cuối clip, kết ở một nhịp tự nhiên (ánh nhìn, "
           "phản ứng, đặt đồ vật xuống); máy chuyển động đều và liên tục từ khung đầu đến khung cuối.")
 ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân, bàn tay 5 ngón, cơ thể tách bạch với người bên "
@@ -57,7 +57,7 @@ ANATOMY = ("GIẢI PHẪU VÀ TRANG PHỤC: mỗi người đúng 2 tay, 2 chân
 REAL_SKIN = "Người thật quay bằng máy điện ảnh: da có lỗ chân lông, tóc từng sợi, bề mặt da tự nhiên."
 MAX_REFS = 10         # muse2api accepts at most 10 reference files per job (images + audio + video)
 MAX_CHAIN = 4         # after this many chained shots, re-anchor faces on the character photos
-EDIT_VERSION = 6      # bump when the editing recipe changes so finished episodes re-assemble
+EDIT_VERSION = 7      # bump when the editing recipe changes so finished episodes re-assemble
 NO_TEXT = "RÀNG BUỘC: không chèn chữ, phụ đề hay logo lên hình; không đổi mặt nhân vật."
 NO_TEXT_AD = ("RÀNG BUỘC: không chèn chữ hay phụ đề lên hình (chữ in sẵn trên bao bì sản phẩm giữ nguyên); "
               "không đổi mặt nhân vật; không làm méo sản phẩm.")
@@ -802,6 +802,25 @@ def drop_take(lib: Library, fid: str, sid: str, job: str) -> dict:
         return lib.save_film(film)
 
 
+def ensure_takes(lib: Library, fid: str, per_scene: int) -> int:
+    """"Mỗi cảnh N bản": give every scene N-1 extra takes (the scoreboard keeps the best one, as a
+    ComfyUI artist renders several seeds and keeps the winner). Returns how many takes it added."""
+    want = max(0, min(MAX_TAKES, int(per_scene or 1)) - 1)
+    added = 0
+    with lib.lock:
+        film = ensure_scene_ids(lib, lib.film(fid))
+        for e, ep in enumerate(film.get("episodes") or []):
+            for scene in ep["scenes"]:
+                takes = list(scene.get("takes") or [])
+                while len(takes) < want:
+                    takes.append(f"{base_job(e + 1, scene)}-b{len(takes) + 2}")
+                    added += 1
+                scene["takes"] = takes
+        if added:
+            lib.save_film(film)
+    return added
+
+
 def pick_take(lib: Library, fid: str, sid: str, job: str | None) -> dict:
     with lib.lock:
         film = lib.film(fid)
@@ -930,12 +949,18 @@ def clear_keyframe(lib: Library, fid: str, sid: str) -> dict:
 
 
 # ---- post-production -----------------------------------------------------------------
+def _done_clip(rows: dict[str, JobRow], job: str) -> Path | None:
+    row = rows.get(job or "")
+    return Path(row.output) if row and row.status == DONE and row.output and Path(row.output).is_file() else None
+
+
 def chosen_clip(rows: dict[str, JobRow], e_no: int, scene: dict) -> Path | None:
-    for job in (scene.get("pick"), base_job(e_no, scene)):
-        row = rows.get(job or "")
-        if row and row.status == DONE and row.output and Path(row.output).is_file():
-            return Path(row.output)
-    return None
+    """The take an episode uses: the one the editor picked, else the best-scoring finished take
+    (scoring.take_report: face likeness + picture checks), the base take winning ties."""
+    if scene.get("pick") and (picked := _done_clip(rows, scene["pick"])):
+        return picked
+    done = [c for c in (_done_clip(rows, j) for j in [base_job(e_no, scene), *(scene.get("takes") or [])]) if c]
+    return (scoring.best_of(done) if len(done) > 1 else done[0]) if done else None
 
 
 def _recipe(*parts: object) -> str:
@@ -993,7 +1018,7 @@ def produce_episode(lib: Library, film: dict, rows: dict[str, JobRow], e_no: int
                  srt=srt if post["subtitles"] != "none" else None, burn=post["subtitles"] == "burn",
                  music=music if music and music.is_file() else None, music_db=float(post["music_db"]),
                  title=episode_title(e_no, episode["title"]) if post["title_card"] else "",
-                 upscale=bool(post["upscale"]),
+                 upscale=bool(post["upscale"]), look=str(post.get("look") or "off"),
                  cta=(episode.get("cta_line") or (film.get("ad") or {}).get("cta") or "")
                  if film.get("kind") == "ad" and post.get("cta_card", True) else "")
     raw.unlink(missing_ok=True)

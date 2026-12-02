@@ -181,6 +181,14 @@ class Store:
         return [r[0] for r in self.db.execute("SELECT DISTINCT batch FROM jobs ORDER BY batch")]
 
     # ---- transitions -------------------------------------------------------
+    def render_seconds(self, limit: int = 40) -> float | None:
+        """Median wall time of the latest finished renders (send -> done), for queue ETAs."""
+        rows = self.db.execute(
+            "SELECT updated_at - submitted_at FROM jobs WHERE status='done' AND submitted_at IS NOT NULL"
+            " ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+        times = sorted(r[0] for r in rows if r[0] is not None and 20 <= r[0] <= 3600)
+        return times[len(times) // 2] if times else None
+
     def _set(self, batch: str, job_id: str, **cols: object) -> None:
         cols["updated_at"] = time.time()
         sets = ", ".join(f"{k}=?" for k in cols)

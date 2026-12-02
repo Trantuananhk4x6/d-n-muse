@@ -158,6 +158,9 @@ class CastLockTest(unittest.TestCase):
         self.assertEqual(names("Lan Anh cười"), ["Lan Anh"])                  # not also "Lan"
         self.assertEqual(names("Lan Anh gặp Lan"), ["Lan Anh", "Lan"])
         self.assertEqual(names("Lanh lảnh, Minhh"), [])                       # whole words only
+        # Vietnamese names are ordinary words too: only the written name (or "@name") counts
+        self.assertEqual(names("ngữ điệu nhẹ, thông minh, lan toả"), [])
+        self.assertEqual(names("thông minh, @lan"), ["Lan"])
 
     def test_lock_block_shares_budget_numbers_tokens_and_fixes_sides(self) -> None:
         people = ch.cast_people(self.lib, [self.lan, self.minh], budget=3)

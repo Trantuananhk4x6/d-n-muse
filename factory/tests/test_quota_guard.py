@@ -55,6 +55,28 @@ class QuotaGuardTest(unittest.TestCase):
         self.assertEqual(client.calls, [("b", False)])
         self.assertAlmostEqual(g.parked()["b"], NOW - 60 + 24 * 3600)
 
+    def test_a_failed_quota_read_never_parks_and_a_misparked_account_comes_back(self) -> None:
+        client = FakeClient([acc("a", "额度查询失败: timeout"), acc("b", "会话有效；额度读取失败")])
+        g = self.guard(client)
+        g.sweep()
+        self.assertEqual((client.calls, g.parked()), ([], {}))
+        self.path.write_text('{"a": %f}' % (NOW + 3 * 3600), encoding="utf-8")   # parked by the old misreading
+        client.list[0]["enabled"] = False
+        g.sweep()
+        self.assertEqual((client.calls, g.parked()), ([("a", True)], {}))
+
+    def test_a_region_blocked_account_is_said_so_and_rechecked_daily(self) -> None:
+        note = ("任务异常: 模型未生成媒体，仅返回文本: tính năng tạo video hiện không khả dụng cho tài khoản này "
+                "ở khu vực của bạn. Đây là giới hạn cố định")
+        client = FakeClient([acc("a"), acc("b", note)])
+        g = self.guard(client)
+        g.sweep()
+        self.assertAlmostEqual(g.parked()["b"], NOW + 24 * 3600)
+        health = account_health(client.list[1] | {"enabled": True}, NOW)
+        self.assertEqual(health["state"], "limit")
+        self.assertIn("khu vực", health["reason"])
+        self.assertNotIn("Hết lượt", health["reason"])
+
     def test_all_empty_waits_until_the_first_comes_back_at_most_default(self) -> None:
         client = FakeClient([acc("a", LIMIT, checked=NOW - 23.5 * 3600), acc("b", LIMIT)])
         self.assertAlmostEqual(self.guard(client).sweep(), 1800.0)       # 30 min left < default? no: capped

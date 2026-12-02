@@ -39,17 +39,19 @@ STYLES: dict[str, dict] = {
     "edm": {"label": "EDM sôi động", "bpm": (120, 128), "drums": "four", "bass": "offbeat", "keys": "pluck16",
             "pad": "supersaw", "lead": "square", "swing": 0.0, "pump": True, "minor": True},
     "cinematic": {"label": "Điện ảnh hùng tráng", "bpm": (64, 90), "drums": "epic", "bass": "drone",
-                  "keys": "piano4", "pad": "strings", "lead": "strings", "arp": "harp", "swing": 0.0, "minor": True},
+                  "keys": "piano4", "pad": "strings", "lead": "strings", "arp": "harp", "horns": True,
+                  "verse_lead": True, "swing": 0.0, "minor": True},
     "acoustic": {"label": "Acoustic mộc", "bpm": (82, 108), "drums": "soft", "bass": "root5", "keys": "strum",
-                 "pad": "soft", "lead": "whistle", "swing": 0.08, "minor": False},
+                 "pad": "soft", "lead": "flute", "swing": 0.08, "minor": False},
     "ballad": {"label": "Ballad cảm xúc", "bpm": (60, 76), "drums": "ballad", "bass": "sub", "keys": "piano8",
-               "pad": "strings", "lead": "piano", "swing": 0.0, "minor": False},
+               "pad": "strings", "lead": "piano", "verse_lead": True, "swing": 0.0, "minor": False},
     "vui": {"label": "Vui tươi, lễ hội", "bpm": (108, 128), "drums": "pop", "bass": "pulse", "keys": "pizz8",
             "pad": "saw", "lead": "glock", "swing": 0.0, "minor": False, "scale": "penta"},
-    "dangian": {"label": "Dân tộc Việt (đàn tranh)", "bpm": (70, 96), "drums": "soft", "bass": "root5",
-                "keys": "tranh", "pad": "soft", "lead": "tranh", "swing": 0.0, "minor": False, "scale": "penta"},
+    "dangian": {"label": "Dân tộc Việt (đàn tranh, sáo)", "bpm": (70, 96), "drums": "soft", "bass": "root5",
+                "keys": "tranh", "pad": "soft", "lead": "flute", "verse_lead": True, "swing": 0.0, "minor": False,
+                "scale": "penta"},
     "piano": {"label": "Piano mộc, sâu lắng", "bpm": (60, 80), "drums": "none", "bass": "drone", "keys": "piano8",
-              "pad": "strings", "lead": "piano", "swing": 0.0, "minor": False, "quiet_pad": True},
+              "pad": "strings", "lead": "piano", "verse_lead": True, "swing": 0.0, "minor": False, "quiet_pad": True},
 }
 
 
@@ -114,9 +116,11 @@ def highpass(x: list[float]) -> list[float]:
 
 # ---- instruments (cached per pitch and length) -------------------------------------------
 # synth voices played by a real recording when the instrument set is installed (instruments.py)
-REAL = {"piano": "piano", "bell": "glock", "glock": "glock", "pizz": "pizz", "harp": "harp", "tranh": "tranh"}
+REAL = {"piano": "piano", "bell": "glock", "glock": "glock", "pizz": "pizz", "harp": "harp", "tranh": "tranh",
+        "flute": "flute", "whistle": "flute", "horn": "horn"}
 # voices that only exist as recordings: what plays them without the set
-STAND_IN = {"pizz": "pluck", "harp": "guitar", "tranh": "guitar", "glock": "bell"}
+STAND_IN = {"pizz": "pluck", "harp": "guitar", "tranh": "guitar", "glock": "bell", "flute": "whistle",
+            "horn": "strings"}
 REAL_HITS = ("snare", "rim", "hat", "openhat", "clap", "shaker", "tom", "crash", "bassdrum", "timpani")
 HIT_STAND_IN = {"bassdrum": "kick", "timpani": "tom"}
 
@@ -344,6 +348,102 @@ def degree_midi(deg: int, scale: tuple[int, ...], key: int, octave: int = 72) ->
     return octave + key + scale[i] + 12 * o
 
 
+def lead_voicing(prev: list[int] | None, root: int, intervals: tuple[int, ...],
+                 low: int = 52, high: int = 74) -> list[int]:
+    """The chord placed so every voice moves as little as possible from the previous chord, the
+    way a pianist or a string section changes chords (no block jumps between bars)."""
+    base = voicing(root, intervals)
+    if not prev:
+        return base
+    cands = []
+    for inv in range(len(base)):
+        v = sorted(base[inv:] + [m + 12 for m in base[:inv]])
+        for shift in (-12, 0, 12):
+            c = [m + shift for m in v]
+            if low <= c[0] and c[-1] <= high:
+                cands.append(c)
+
+    def cost(c: list[int]) -> int:
+        n = min(len(c), len(prev))
+        return sum(abs(a - b) for a, b in zip(c[:n], prev[:n])) + 3 * abs(len(c) - len(prev))
+    return min(cands, key=cost) if cands else base
+
+
+# one bar of a sung line: (onset, length) in beats; slow songs move in eighths, fast ones breathe
+RHYTHMS = {
+    "busy": (((0, 0.5), (0.5, 0.5), (1, 1), (2, 1), (3, 1)), ((0, 1.5), (1.5, 0.5), (2, 0.5), (2.5, 0.5), (3, 1)),
+             ((0, 0.75), (0.75, 0.75), (1.5, 0.5), (2, 1), (3, 1)), ((0.5, 0.5), (1, 0.5), (1.5, 0.5), (2, 2))),
+    "calm": (((0, 1.5), (1.5, 0.5), (2, 2)), ((0, 1), (1, 1), (2, 2)), ((0.5, 0.5), (1, 1.5), (2.5, 1.5)),
+             ((0, 2), (2, 1), (3, 1))),
+}
+CADENCE = ((0, 1), (1, 3))
+LEAD_CENTER = {"flute": 76, "whistle": 76, "glock": 84, "bell": 79, "tranh": 69, "piano": 72, "strings": 72,
+               "ep": 72, "lead": 72, "square": 72, "horn": 62}
+
+
+def phrase_melody(rng: random.Random, scale: tuple[int, ...], key: int, chords: list[set[int]],
+                  center: int, busy: bool) -> list[tuple[float, float, int]]:
+    """A singable line (beat offset, length, midi) over the bars of a section, in 4-bar phrases:
+    motif, the motif again, an answer, a cadence held long. Strong beats land on chord tones
+    nearest the previous note (stepwise, singable), weak beats move by scale steps, the line
+    rises through a phrase and falls into its cadence; the last note of the section is home."""
+    notes = [m for m in range(center - 14, center + 15) if (m - key) % 12 in scale]
+    pool = RHYTHMS["busy" if busy else "calm"]
+    motif, answer = rng.choice(pool), rng.choice(pool)
+    cur = min(notes, key=lambda m: abs(m - center))
+    out: list[tuple[float, float, int]] = []
+    for b, pcs in enumerate(chords):
+        pos = b % 4
+        rhythm = CADENCE if pos == 3 else answer if pos == 2 else motif
+        for i, (at, length) in enumerate(rhythm):
+            last = b == len(chords) - 1 and i == len(rhythm) - 1
+            if at in (0, 2) or pos == 3:
+                tones = [m for m in notes if m % 12 in pcs] or notes
+                if last:
+                    tones = [m for m in notes if (m - key) % 12 == 0] or tones
+                aim = cur + (2 if pos < 2 else -2 if pos == 3 else 0)
+                cur = min(tones, key=lambda m: abs(m - aim) + (0.6 if m == cur else 0.0))
+            else:
+                idx = min(range(len(notes)), key=lambda k: abs(notes[k] - cur))
+                step = rng.choice((-1, 1, 1, 2, -2))
+                if cur > center + 7:
+                    step = -abs(step)
+                elif cur < center - 5:
+                    step = abs(step)
+                cur = notes[max(0, min(len(notes) - 1, idx + step))]
+            out.append((b * 4 + at, length * 0.92, cur))
+    return out
+
+
+def reverb_ir(dest: Path, seconds: float = 2.2, rt60: float = 1.9) -> Path:
+    """A stereo room impulse (decorrelated decaying noise, darker as it fades, a few early
+    reflections after a short pre-delay) for ffmpeg's afir: a smooth hall instead of echoes."""
+    rng = random.Random(1)
+    n = int(seconds * SR)
+    pre = int(0.018 * SR)
+    chans = []
+    for c in range(2):
+        out, lp = [0.0] * n, 0.0
+        for i in range(pre, n):
+            t = (i - pre) / SR
+            cut = 0.55 - 0.4 * min(1.0, t / rt60)          # high end dies first
+            lp += cut * (rng.uniform(-1, 1) - lp)
+            out[i] = lp * math.exp(-6.9 * t / rt60)
+        for k, (at, g) in enumerate(((0.011, 0.5), (0.019, 0.35), (0.029, 0.28), (0.041, 0.2))):
+            out[pre + int((at + 0.003 * c * (k % 2)) * SR)] += g
+        chans.append(out)
+    # unit energy per channel: convolved (afir irnorm=-1) the hall comes back at the level of what
+    # went in, so REVERB_WET and the sends read as real proportions of the dry sound
+    norms = [math.sqrt(sum(x * x for x in ch)) or 1.0 for ch in chans]
+    with wave.open(str(dest), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(struct.pack(f"<{2 * n}h", *(int(x / norms[c] * 32767) for pair in zip(*chans)
+                                                   for c, x in enumerate(pair))))
+    return dest
+
+
 def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
     """Synthesise every stem of a normalised score into folder/<stem>.wav."""
     style = STYLES[score["style"]]
@@ -355,8 +455,10 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
     mix = Mix(seconds)
     rng = random.Random(score.get("seed", 7))
     scale = SCALES[style.get("scale") or ("minor" if minor else "major")]
-    hook = melody(rng, scale, key)
     swing = style.get("swing", 0.0)
+    center = LEAD_CENTER.get(style.get("lead") or "", 72)
+    lines: dict[tuple, list[tuple[float, float, int]]] = {}   # one melody per section kind: choruses repeat
+    prev_tones: list[int] | None = None
 
     def step_time(bar_start: float, step: int) -> float:
         t = bar_start + step * beat / 4
@@ -370,10 +472,20 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
         rising = si + 1 < len(score["sections"]) and score["sections"][si + 1]["level"] == "high" and level != "high"
         if level == "high" and prev_level != "high" and si and style["drums"] != "none":
             mix.add("drums", t0, drum("crash"), 0.9)
+        elif si and level != "low" and style["drums"] != "none":
+            mix.add("drums", t0, drum("crash"), 0.45)         # a lighter mark on every new section
+        line: list[tuple[float, float, int]] = []
+        if style.get("lead") and (level == "high" or (level == "mid" and style.get("verse_lead"))):
+            sig = (sec["name"], tuple(sec["chords"]), sec["bars"], level)
+            if sig not in lines:
+                pcs = [{(r + i) % 12 for i in ivs} for r, ivs in (chords[b % len(chords)] for b in range(sec["bars"]))]
+                lines[sig] = phrase_melody(random.Random(f"{score.get('seed', 7)}-{sig}"), scale, key, pcs,
+                                           center + (0 if level == "high" else -3), busy=bpm < 100)
+            line = lines[sig]
         for b in range(sec["bars"]):
             bs = t0 + b * bar
             root, iv = chords[b % len(chords)]
-            tones = voicing(root, iv)
+            tones = prev_tones = lead_voicing(prev_tones, root, iv)
             n_bar = int(bar * SR)
             # pad: the whole bar (quiet in calm sections, gone in the busiest acoustic ones)
             pad_gain = {"low": 0.6, "mid": 0.65, "high": 0.8}[level] * (0.45 if style.get("quiet_pad") else 1.0)
@@ -454,7 +566,17 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                         steps = (12,)
                     for st in steps:
                         vel = rng.uniform(0.82, 1.0) * (0.6 if level == "low" else 1.0)
+                        if kind in ("hat", "shaker"):          # a groove leans on the beat, offbeats lighter
+                            vel *= 1.0 if st % 4 == 0 else 0.72 if st % 2 == 0 else 0.55
                         mix.add("kick" if kind == "kick" else "drums", step_time(bs, st), drum(kind, st // 2), vel)
+                    if kind == "snare" and level != "low" and style["drums"] in ("pop", "boombap", "ballad"):
+                        for st in (7, 15) if b % 2 else (15,):   # ghost notes: the snare breathes between hits
+                            mix.add("drums", step_time(bs, st), drum("snare", 1), 0.16)
+                fill_bar = b % 4 == 3 and not (rising and b == sec["bars"] - 1)
+                if fill_bar and level != "low" and style["drums"] in ("pop", "boombap", "ballad", "epic", "soft"):
+                    kind = "tom" if style["drums"] in ("ballad", "epic") else "snare"
+                    for k, st in enumerate((12, 13, 14, 15) if style["drums"] != "soft" else (14, 15)):
+                        mix.add("drums", step_time(bs, st), drum(kind, k), 0.3 + 0.12 * k)
                 if level == "high" and style["drums"] in ("four", "pop"):
                     for st in range(1, 16, 2):
                         mix.add("drums", step_time(bs, st), drum("hat"), 0.35)
@@ -465,12 +587,16 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                         mix.add("drums", bs + (8 + (k - 8)) * beat / 4, drum("snare"), 0.25 + 0.06 * (k - 8))
                 if style["drums"] != "none":
                     mix.add("drums", bs + bar - 1.8, drum("riser"), 0.8)
-            # hook melody in the big sections
-            if level == "high" and style.get("lead"):
-                for at, length, deg in hook:
-                    if b % 2 == int(at // 4):
-                        m = degree_midi(deg, scale, key)
-                        mix.add("lead", bs + (at % 4) * beat, note(style["lead"], m, int(length * beat * SR)), 0.8)
+            # the melody: chorus line in the big sections, a softer verse line where the style sings
+            for at, length, m in line:
+                if int(at // 4) == b:
+                    mix.add("lead", bs + (at % 4) * beat + rng.uniform(0, 0.01),
+                            note(style["lead"], m, int(length * beat * SR)),
+                            (0.8 if level == "high" else 0.5) * rng.uniform(0.9, 1.0))
+            # horns: long chord tones under the big sections (film scores)
+            if style.get("horns") and level == "high":
+                for m in voicing(root, iv, 48, 62)[:2] + [48 + root % 12]:
+                    mix.add("brass", bs, note("horn", m, n_bar + int(0.2 * SR)), 0.6)
         t0 += sec["bars"] * bar
         prev_level = level
     # final chord rings out
@@ -493,33 +619,42 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
     return paths, seconds
 
 
-STEM_MIX = {   # gain, left, right, reverb send
-    "kick": (0.95, 1.0, 1.0, False), "drums": (0.6, 0.85, 1.0, False), "bass": (0.8, 1.0, 1.0, False),
-    "pad": (0.42, 1.0, 1.0, True), "keys": (0.62, 1.0, 0.8, True), "lead": (0.5, 0.9, 1.0, True),
+STEM_MIX = {   # gain, left, right, reverb send, high-pass Hz (keeps the low end for kick and bass)
+    "kick": (0.95, 1.0, 1.0, 0.0, 0), "drums": (0.6, 0.85, 1.0, 0.12, 0), "bass": (0.8, 1.0, 1.0, 0.0, 0),
+    "pad": (0.42, 1.0, 1.0, 0.5, 150), "keys": (0.62, 1.0, 0.8, 0.32, 110), "lead": (0.5, 0.9, 1.0, 0.4, 180),
+    "brass": (0.5, 1.0, 0.85, 0.5, 90),
 }
+REVERB_WET = 0.25   # shared hall level: a 1.9 s tail sums ~5 dB over its input, so pad (send 0.5) sits ~13 dB under
 
 
 def master(stems: dict[str, Path], dest: Path, seconds: float, style: str) -> Path:
     """Mix the stems into a finished stereo M4A: pan, reverb, sidechain pump, glue, -14 LUFS."""
     names = [n for n in STEM_MIX if n in stems]
     pump = STYLES[style].get("pump") and "kick" in stems
-    graph, outs = [], []
+    graph, outs, sends = [], [], []
     if pump:
         graph.append(f"[{names.index('kick')}:a]asplit=2[kick_main][kick_sc0];[kick_sc0]pan=stereo|c0=c0|c1=c0[kick_sc]")
     for i, name in enumerate(names):
-        gain, left, right, verb = STEM_MIX[name]
+        gain, left, right, send, cut = STEM_MIX[name]
         src = "[kick_main]" if pump and name == "kick" else f"[{i}:a]"
-        chain = f"{src}volume={gain},pan=stereo|c0={left}*c0|c1={right}*c0"
+        chain = f"{src}volume={gain}" + (f",highpass=f={cut}" if cut else "") + f",pan=stereo|c0={left}*c0|c1={right}*c0"
         if name == "pad":
             chain += ",adelay=delays=0|13"          # Haas widening
-        if verb:
-            chain += ",aecho=0.85:0.55:47|83|131|197:0.28|0.21|0.15|0.09"
+        if send:   # dry on, a copy into the shared hall
+            graph.append(f"{chain},asplit=2[dry{i}][snd{i}0]")
+            graph.append(f"[snd{i}0]volume={send}[snd{i}]")
+            sends.append(f"[snd{i}]")
+            chain = f"[dry{i}]anull"
         if pump and name == "pad":
             graph.append(f"{chain}[pre_{name}]")
             graph.append(f"[pre_{name}][kick_sc]sidechaincompress=threshold=0.04:ratio=7:attack=4:release=170[s{i}]")
         else:
             graph.append(f"{chain}[s{i}]")
         outs.append(f"[s{i}]")
+    if sends:   # one hall for everything: the instruments sound like they share a room
+        graph.append(f"{''.join(sends)}amix=inputs={len(sends)}:duration=longest:normalize=0[sendmix]")
+        graph.append(f"[sendmix][{len(names)}:a]afir=irnorm=-1,volume={REVERB_WET}[hall]")
+        outs.append("[hall]")
     warm = ",lowpass=f=8800" if STYLES[style].get("warm") else ""
     end = max(0.0, seconds - 2.2)
     graph.append(f"{''.join(outs)}amix=inputs={len(outs)}:duration=longest:normalize=0,"
@@ -531,13 +666,18 @@ def master(stems: dict[str, Path], dest: Path, seconds: float, style: str) -> Pa
     dest.parent.mkdir(parents=True, exist_ok=True)
     mixed = dest.with_name(dest.stem + ".mix.wav")
     tmp = dest.with_name(dest.stem + ".tmp" + dest.suffix)
+    ir = dest.with_name(dest.stem + ".hall.wav")
+    if sends:
+        args += ["-i", str(reverb_ir(ir))]
     try:
         _ffmpeg([*args, "-filter_complex", ";".join(graph), "-map", "[out]", "-c:a", "pcm_s16le",
                  "-t", f"{seconds:.3f}", str(mixed)], 600, "trộn nhạc")
-        _ffmpeg(["-i", str(mixed), "-af", loudness_filter(mixed) + ",alimiter=limit=0.7:attack=2:release=60:level=false", "-ar", "44100", "-c:a", "aac", "-b:a", "192k",
-                 str(tmp)], 600, "chuẩn âm lượng nhạc")
+        # after the loudness move a true-peak-safe limiter: sharp plucks (đàn tranh) overshot 0 dBTP in AAC
+        _ffmpeg(["-i", str(mixed), "-af", loudness_filter(mixed) + ",alimiter=limit=0.7:attack=2:release=60:level=false",
+                 "-ar", "44100", "-c:a", "aac", "-b:a", "192k", str(tmp)], 600, "chuẩn âm lượng nhạc")
     finally:
         mixed.unlink(missing_ok=True)
+        ir.unlink(missing_ok=True)
     tmp.replace(dest)
     return dest
 

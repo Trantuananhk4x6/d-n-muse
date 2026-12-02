@@ -16,6 +16,8 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
+import urllib.error
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -34,19 +36,19 @@ from .claude import ClaudeWriter
 from .quota_guard import QuotaGuard
 from .client import ApiError, MuseClient
 from .config import PROJECT_ROOT, Settings
-from .errors import FactoryError, Verdict, classify, vi_reason
+from .errors import REGION_RE, FactoryError, Verdict, classify, vi_reason
 from .characters import (ANGLES, add_photos, analyze_character, audio_count, cast_people, clear_voice, delete_image,
                          find_cast, image_count, lock_block, lock_mode, make_angles, new_character, set_voice,
                          voice_from_clip, voice_lock)
 from . import camera, identity, kinds, publish
 from .faces import LOOSE
-from . import likeness, qc
+from . import faceswap, likeness, qc
 from .ads import write_ads
 from .films import (CLIP_SECONDS, FULL_FILM, MAX_LONG_SECONDS, POST_DEFAULTS, Library, add_take, base_job,
-                    chosen_clip, clear_keyframe, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
+                    chosen_clip, clear_keyframe, ensure_takes, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
                     make_keyframes, new_film, voice_pilots, capture_voice, photo_keyframe, pick_take, plan_beats, produce_film, scene_specs, film_plan,
                     style_text, FREE_RENDERS_PER_WEEK, MAX_EPISODES, MAX_SCENES, MB_PER_SCENE, SCENE_SECONDS)
-from .media import TRANSITIONS, probe
+from .media import LOOKS, TRANSITIONS, probe
 from .writer import GENRES, import_script, rewrite_episode, save_episodes, write_script
 from .jobs import ASPECTS, JobSpec, load_jobs
 from . import batch as batchlib
@@ -61,7 +63,7 @@ from . import campaign as camp
 from . import remix as remixlib
 from . import audio, beatvideo
 from .library import new_id
-from . import instruments
+from . import instruments, novel, scoring
 from .music import MusicLibrary, compose as compose_song, new_song, styles as music_styles
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -123,7 +125,9 @@ class Studio:
         self.runs: dict[str, Run] = {}
         self.logs: dict[str, deque[str]] = {}
         self.lock = threading.Lock()
+        self._stamps: set[str] = set()   # Tạo video ids handed out this second
         self.faceqc = likeness.FaceQC()
+        self.faceswap = faceswap.FaceSwap()   # real-face swap after render (consented characters only)
         self.verify = self._verify   # black / frozen / too-short / clearly wrong face -> automatic re-render
         self.lanes = 0           # background jobs that need the Muse account right now (chat, images)
         self.status = MuseClient(settings.server, settings.api_key, timeout=5)  # status polls must never hang
@@ -196,12 +200,26 @@ class Studio:
     def _verify(self, path: Path) -> object:
         """Runner verify hook: picture QC, then face likeness for film clips (skipped when the
         faceqc container is not running)."""
-        info = qc.check(path)
+        info = qc.check(path, cuts_ok=qc.wants_cuts(self._job_prompt(path)))
+        try:
+            if faceswap.swap_clip(self.lib, self.faceswap, path):   # the real face is back: score that
+                info = probe(path)
+        except (OSError, urllib.error.URLError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"[faceswap] {path.name}: {exc}")   # never block a render: the clip keeps Muse's face
         face = likeness.check_clip(self.lib, self.faceqc, path)
         if face and face.get("restored"):     # the earlier, truer-faced render is back in place
             info = probe(path)
         self._lock_voices(path.parent.parent.name.removeprefix("phim-"), {path.stem: path})
         return info
+
+    def _job_prompt(self, clip: Path) -> str:
+        """The prompt a rendered clip (<batch>/clips/<job>.mp4) was made from, "" when unknown."""
+        store = Store(self.s.db_path)
+        try:
+            row = next((r for r in store.rows(clip.parent.parent.name) if r.job_id == clip.stem), None)
+        finally:
+            store.close()
+        return row.spec.prompt if row else ""
 
     def _lock_voices(self, fid: str, clips: dict[str, Path]) -> None:
         """Khoá giọng: a speaker's first rendered line (their pilot, see films.voice_pilots) gives
@@ -362,6 +380,9 @@ class Studio:
     def _resume_script(self, film: dict) -> None:
         """The writer died with the old process: carry on where it stopped."""
         fid = film["id"]
+        if film.get("novel"):                                 # a novel: digests/episodes done are kept
+            self._script_chore(fid, lambda: self._write_novel(fid))
+            return
         if film.get("kind") != "ad" and film.get("source_script") and not film.get("bible"):
             text = film["source_script"]                      # imported script: read it again
             self._script_chore(fid, lambda: import_script(self.lib, self.slow, fid, text))
@@ -486,6 +507,51 @@ class Studio:
                 "slots": {"used": self.slots.used, "limit": self.slots.limit},
                 "account_alerts": self.account_alerts() if server.get("ok") else []}
 
+    CHORE_LABELS = {"script": "Viết kịch bản", "keyframes": "Vẽ khung mở đầu", "identity": "Bộ nhận diện",
+                    "angles": "Vẽ góc mặt nhân vật", "produce": "Ghép phim", "publish": "Gói đăng", "music": "Soạn nhạc",
+                    "musicqc": "Nghe nhịp bài nhạc", "beat": "Video theo nhạc", "long": "Video dài",
+                    "instruments": "Tải bộ nhạc cụ", "campaign": "Quảng cáo", "remix": "Dựng từ video có sẵn"}
+    DEFAULT_RENDER_SECONDS = 240.0
+
+    def queue(self) -> dict:
+        """Everything the studio is doing, ComfyUI-queue style: renders running (with how long),
+        waiting per batch with an ETA from the real median render time, and background chores."""
+        now = time.time()
+        titles = {QUICK: "Tạo video", **self.titles()}
+        store = Store(self.s.db_path)
+        try:
+            avg = store.render_seconds() or self.DEFAULT_RENDER_SECONDS
+            running, batches = [], []
+            for name in store.batches():
+                rows = store.rows(name)
+                active = [r for r in rows if r.status == "running"]
+                waiting = [r for r in rows if r.status == "pending"]
+                if not active and not waiting:
+                    continue
+                for r in active:
+                    elapsed = max(0.0, now - (r.submitted_at or now))
+                    running.append({"batch": name, "title": titles.get(name) or name, "job": r.job_id,
+                                    "prompt": r.spec.prompt[:140], "elapsed": round(elapsed), "attempts": r.attempts,
+                                    "progress": round(min(0.97, elapsed / avg), 2)})
+                batches.append({"batch": name, "title": titles.get(name) or name, "running": len(active),
+                                "waiting": len(waiting), "done": sum(1 for r in rows if r.status == "done"),
+                                "failed": sum(1 for r in rows if r.status == "failed"), "total": len(rows),
+                                "active": self.running(name), "paused": name in self.paused()})
+        finally:
+            store.close()
+        capacity = max(1, self.capacity())
+        left = sum(max(0.0, avg - r["elapsed"]) for r in running)
+        for b in batches:   # batches share the slots: ETA if the whole queue drains at full capacity
+            b["eta"] = round(left / capacity + -(-sum(x["waiting"] for x in batches) // capacity) * avg)                 if b["active"] and not b["paused"] else None
+        chores = [{"key": key, "label": self.CHORE_LABELS.get(key.split("-", 1)[0], key.split("-", 1)[0]),
+                   "title": titles.get(Library.batch_name(key.split("-", 1)[1].split("-")[0])) if "-" in key else ""}
+                  for key, thread in list(self.chores.items()) if thread.is_alive()]
+        return {"slots": {"used": self.slots.used, "limit": self.slots.limit, "capacity": capacity},
+                "render_seconds": round(avg), "running": sorted(running, key=lambda r: -r["elapsed"]),
+                "batches": batches, "chores": chores,
+                "eta": round(left / capacity + -(-sum(b["waiting"] for b in batches) // capacity) * avg)
+                if running or any(b["waiting"] for b in batches) else 0}
+
     def batch(self, name: str) -> dict:
         store = Store(self.s.db_path)
         try:
@@ -574,7 +640,7 @@ class Studio:
         if move := camera.line(body.get("camera")):   # composer's camera preset (Veo-style control)
             prompt += "\n" + move
         count = max(1, min(int(body.get("count") or 1), 8))
-        stamp = time.strftime("%m%d-%H%M%S")
+        stamp = self._quick_stamp()
         cast = self._cast(body.get("cast"), prompt)
         if body.get("multi") and duration > CLIP_SECONDS:   # "Nhiều cảnh": one sentence -> a multi-shot film
             return self._quick_film(prompt, aspect, duration, cast, source)
@@ -637,6 +703,16 @@ class Studio:
             write_json(self._long_path(), meta, indent=None)
 
     SHOT_SECONDS = 7.5   # "Nhiều cảnh": one shot per this many seconds (Muse clips are 5-10 s)
+
+    def _quick_stamp(self) -> str:
+        """Job id base for Tạo video: the clock, made unique (…36b, …36c) when several requests land
+        in one second; they used to share an id, so each one replaced the previous job."""
+        with self.lock:
+            clock = time.strftime("%m%d-%H%M%S")
+            used = self._stamps if self._stamps and next(iter(self._stamps))[:11] == clock else set()
+            stamp = next(clock + suffix for suffix in ["", *"bcdefghijklmnopqrstuvwxyz"] if clock + suffix not in used)
+            self._stamps = used | {stamp}
+            return stamp
 
     def _quick_film(self, prompt: str, aspect: str, seconds: int, cast: list[dict], source: str = "") -> dict:
         """Seedance-style multi-shot: one sentence becomes a one-episode film in Xưởng phim. The writer
@@ -1193,7 +1269,7 @@ class Studio:
                 "essential_ok": a.get("essential_ok", False),
                 "plan": _vi_plan(quota.get("plan")), "used": quota.get("weekly_used_pct"),
                 "reset": _vi_date(quota.get("weekly_reset")),
-                "health": (_parked_health(parked[a["id"]]) if a.get("id") in parked and not a.get("enabled", True)
+                "health": (_parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
                            else account_health(a)),
             })
         # every healthy account renders at once; shown so people can see the parallel speed-up
@@ -1235,7 +1311,7 @@ class Studio:
         alerts = []
         parked = self.guard.parked()
         for a in data.get("accounts") or []:
-            health = (_parked_health(parked[a["id"]]) if a.get("id") in parked and not a.get("enabled", True)
+            health = (_parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
                       else account_health(a))
             if health["state"] in ("broken", "limit"):
                 alerts.append({"id": a.get("id"), "label": a.get("label") or a.get("id"), "state": health["state"],
@@ -1349,6 +1425,8 @@ class Studio:
                 raise FactoryError("Nhân vật cần có tên")
             if kinds.normalize(body.get("kind")):
                 changes["kind"] = kinds.normalize(body.get("kind"))
+            if isinstance(body.get("face_consent"), bool):   # the user may swap the real face into videos
+                changes["face_consent"] = body["face_consent"]
             self.lib.update_character(cid, **changes)
         elif verb == "photos":
             add_photos(self.lib, cid, [_decode_image(u) for u in (body.get("photos") or [])[:8]])
@@ -1427,6 +1505,7 @@ class Studio:
                 "rendered": any(j in rows for j in bases), "running": self.running(batch),
                 "finals": finals, "srts": srts, "full": self._media_url(final_dir / f"{FULL_FILM}.mp4"),
                 "cover": _file_url(self.s, cover) if cover else None, "post": post,
+                "takes_per_scene": int(film.get("takes_per_scene") or 1),
                 "music_url": self._media_url(self.lib.film_dir(film["id"]) / post["music"]) if post.get("music") else None,
                 "genre_label": GENRES.get(film.get("genre") or "", ("",))[0],
                 "busy": self._busy(film["id"]), "plan": film_plan(film),
@@ -1443,8 +1522,14 @@ class Studio:
                 specs = {}
             view["scene_state"] = {
                 job: {"status": r.status, "error": r.error, "url": _file_url(self.s, r.output) if r.output else None,
-                      "stale": r.status == "done" and job in specs and hashes.get(job) != specs[job]}
+                      "stale": r.status == "done" and job in specs and hashes.get(job) != specs[job],
+                      **({"score": scoring.take_report(Path(r.output))}
+                         if r.status == "done" and r.output and Path(r.output).is_file() else {})}
                 for job, r in rows.items()}
+            view["auto_pick"] = {   # scenes with several takes and no manual pick: the take used
+                s["id"]: Path(c).stem for e_no, ep in enumerate(film.get("episodes") or [], start=1)
+                for s in ep["scenes"] if s.get("takes") and not s.get("pick")
+                and (c := chosen_clip(rows, e_no, s)) is not None}
             kdir = self.lib.film_dir(film["id"]) / "keyframes"
             view["keyframes"] = {s["id"]: self._media_url(kdir / s["keyframe"])
                                  for ep in film.get("episodes") or [] for s in ep["scenes"] if s.get("keyframe")}
@@ -1534,7 +1619,38 @@ class Studio:
     def film(self, fid: str) -> dict:
         return self._film_view(self.lib.film(fid), detail=True)
 
+    def _novel_text(self, body: dict) -> str:
+        """The novel of a "Chuyển thể tiểu thuyết" request (pasted text or an uploaded file), or ""."""
+        if not (body.get("novel_text") or body.get("novel_file")):
+            return ""
+        if not body.get("rights"):
+            raise FactoryError("Hãy xác nhận bạn có quyền chuyển thể truyện này (tác giả của bạn, đã được cho phép, "
+                               "hoặc truyện đã hết bản quyền).")
+        file = body.get("novel_file") or {}
+        if file:
+            m = re.match(r"^data:[^;,]*;base64,(.+)$", str(file.get("data") or ""), re.S)
+            if not m:
+                raise FactoryError("File truyện không đọc được")
+            return novel.read_book(str(file.get("name") or "truyen.txt"), base64.b64decode(m.group(1)))
+        return str(body.get("novel_text") or "").strip()[:novel.MAX_CHARS]
+
+    def novel_preview(self, body: dict) -> dict:
+        """How a novel will be split before anything is written (no Muse call)."""
+        text = self._novel_text({**body, "rights": True})
+        chapters = novel.split_chapters(text)
+        groups = novel.group_chapters(chapters)
+        per = max(0.5, min(5.0, float(body.get("minutes_per_chapter") or 2)))
+        scenes = sum(novel.scene_plan(groups, round(per * 6 * len(groups))))
+        return {"chars": len(text), "chapters": len(chapters), "episodes": len(groups), "scenes": scenes,
+                "minutes": round(scenes * 10 / 60), "titles": [c["title"] for c in chapters[:6]]}
+
+    def _write_novel(self, fid: str) -> None:
+        from .writer import _chat
+        novel.write_novel(self.lib, self.slow, fid, _chat)   # _script_chore starts auto-render after
+
     def add_film(self, body: dict) -> dict:
+        if body.get("novel_text") or body.get("novel_file"):
+            body = {**body, "split": "custom", "episodes": 1, "scenes": 6, "minutes": None}
         film = new_film(self.lib, body)
         if film.get("kind") == "ad":
             photos = [_decode_image(u) for u in (body.get("product_images") or [])[:4]]
@@ -1547,6 +1663,12 @@ class Studio:
             film["ad"]["product_images"] = names
             self.lib.save_film(film)
             self.write_script(film["id"])
+            return {"id": film["id"]}
+        book = self._novel_text(body)
+        if book:
+            novel.start(self.lib, film["id"], book, body.get("minutes_per_chapter") or 2)
+            self.lib.update_film(film["id"], script_status="writing", script_step="Đọc truyện")
+            self._script_chore(film["id"], lambda: self._write_novel(film["id"]))
             return {"id": film["id"]}
         text = str(body.get("script_text") or "").strip()
         if text:
@@ -1570,6 +1692,10 @@ class Studio:
         if film.get("kind") == "ad":
             self.lib.update_film(fid, script_status="writing", script_error=None, script_step="Tìm insight và hook")
             self._script_chore(fid, lambda: self._write_ad(fid))
+            return {"ok": True}
+        if film.get("novel"):   # "Viết tiếp" of an adaptation continues reading the book
+            self.lib.update_film(fid, script_status="writing", script_error=None, script_step="Đọc tiếp truyện")
+            self._script_chore(fid, lambda: self._write_novel(fid))
             return {"ok": True}
         if resume and not film.get("bible"):
             resume = False  # nothing to continue from: write from the start
@@ -1630,6 +1756,10 @@ class Studio:
                 post["transition"] = body["transition"]
             if body.get("subtitles") in ("none", "file", "burn"):
                 post["subtitles"] = body["subtitles"]
+            if body.get("look") in LOOKS:
+                post["look"] = body["look"]
+            if body.get("takes_per_scene") in (1, 2, 3):
+                self.lib.update_film(fid, takes_per_scene=body["takes_per_scene"])
             for key in ("title_card", "upscale", "cta_card"):
                 if isinstance(body.get(key), bool):
                     post[key] = body[key]
@@ -1703,6 +1833,9 @@ class Studio:
         film = self._migrate(self.lib.film(fid))
         if film.get("script_status") == "writing":
             raise FactoryError("Muse đang viết kịch bản, chờ xong rồi dựng")
+        if int(film.get("takes_per_scene") or 1) > 1:   # several takes per scene, the best one is used
+            ensure_takes(self.lib, fid, film["takes_per_scene"])
+            film = self.lib.film(fid)
         batch = Library.batch_name(fid)
         store = Store(self.s.db_path)
         try:
@@ -2320,7 +2453,14 @@ def _when(ts: float) -> str:
     return time.strftime("%H:%M %d/%m", time.localtime(ts))
 
 
-def _parked_health(until: float) -> dict:
+REGION_REASON = ("Muse không cho tài khoản này tạo video ở khu vực hiện tại (giới hạn cố định của tài khoản, "
+                 "không phải hết lượt). Studio dùng các tài khoản khác")
+
+
+def _parked_health(until: float, note: str = "") -> dict:
+    if REGION_RE.search(note):
+        return {"state": "limit", "label": "Không tạo được video",
+                "reason": f"{REGION_REASON}; thử lại lúc {_when(until)}."}
     return {"state": "limit", "label": "Tạm nghỉ",
             "reason": f"Hết lượt tạo video nên Studio tạm tắt tài khoản này, tự bật lại lúc {_when(until)}. "
                       "Các tài khoản khác vẫn dựng bình thường."}
@@ -2349,6 +2489,8 @@ def account_health(a: dict, now: float | None = None) -> dict:
     if a.get("ok") is False:
         return out("broken", f"Không đăng nhập được: {vi_reason(detail) if detail else 'muse.ai từ chối phiên này'}. "
                              "Đăng nhập lại muse.ai rồi nhập lại cookie.")
+    if detail and REGION_RE.search(note):
+        return out("limit", REGION_REASON + ".")
     if detail and not note.startswith("会话") and classify(note) is Verdict.WAIT_QUOTA:
         back = checked + 24 * 3600 if re.search(r"24\s*(giờ|h|hours?|小时)", note) and checked else 0
         if not back or back > now:
@@ -2495,6 +2637,7 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 "/api/campaigns": studio.campaigns,
                 "/api/remix": studio.remixes,
                 "/api/music": studio.music,
+                "/api/queue": studio.queue,
             }
             if path in routes:
                 return self._guard(lambda: self._json(200, routes[path]()))
@@ -2632,6 +2775,8 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.beat_action(m.group(1), m.group(2)))
                 if path == "/api/films":
                     return self._json(200, studio.add_film(self._body()))
+                if path == "/api/novel/preview":
+                    return self._json(200, studio.novel_preview(self._body()))
                 m = re.match(r"^/api/films/([0-9a-z]+)/([a-z-]+)$", path)
                 if m:
                     return self._json(200, studio.film_action(m.group(1), m.group(2), self._body()))

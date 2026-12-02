@@ -89,6 +89,13 @@ def video_seconds(path: Path) -> float:
     return float(out.strip())
 
 
+def stream_fields(path: Path) -> dict[str, str]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=profile,pix_fmt", "-of", "default=nw=1", str(path)],
+                         capture_output=True, text=True, check=True).stdout
+    return dict(line.split("=", 1) for line in out.strip().splitlines())
+
+
 def make_clip(path: Path, size: str, seconds: float, audio: bool, hold: float = 0.0) -> None:
     """testsrc moves every frame; `hold` adds a frozen copy of the first/last frame (like Muse)."""
     vf = f"tpad=start_duration={hold}:start_mode=clone:stop_duration={hold}:stop_mode=clone" if hold else "null"
@@ -175,12 +182,35 @@ class MediaTest(unittest.TestCase):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=220:d=1.5", str(music)],
                        check=True, capture_output=True)
         out = finish_video(ep, self.root / "final" / "tap01.mp4", aspect="9:16", srt=srt, burn=True,
-                           music=music, title="Tập 1: Gặp lại", upscale=True)
+                           music=music, title="Tập 1: Gặp lại", upscale=True, look="dien-anh")   # graded, grain
         info = probe(out)
         self.assertEqual((info.width, info.height), (1080, 1920))
         self.assertTrue(info.has_audio)
         self.assertAlmostEqual(info.seconds, probe(ep).seconds, delta=0.15)
         self.assertIn("00:00:00,200 --> 00:00:01,800", srt.read_text(encoding="utf-8"))
+
+    def test_every_look_is_a_valid_filter_chain(self) -> None:
+        from muse_factory.media import LOOKS
+        ep = join_clips([self.clip("g1", seconds=1)], self.root / "final" / "g-raw.mp4", "9:16")
+        for look in LOOKS:
+            out = finish_video(ep, self.root / "final" / f"g-{look}.mp4", aspect="9:16", look=look)
+            self.assertGreater(probe(out).seconds, 0.5, look)
+
+    def test_one_lossy_encode_and_a_playable_deliverable(self) -> None:
+        from muse_factory.media import DELIVERY_X264, NORM_TAG, SHARPEN
+        self.assertIn("-pix_fmt", DELIVERY_X264)   # 8-bit 4:2:0 High: plays on phones / social uploads
+        self.assertIn("-maxrate", DELIVERY_X264)   # grain looks must not balloon the upload
+        self.assertEqual(SHARPEN.count("unsharp"), 1)   # one light pass: stronger ones boost Muse's noise
+        clips = [self.clip(f"d{i}", seconds=2) for i in range(2)]
+        master, _ = assemble(clips, self.root / "final" / "m.mp4", "9:16", transition="fade")
+        deliver = join_clips(clips, self.root / "final" / "d.mp4", "9:16")
+        cut = join_clips(clips, self.root / "final" / "c.mp4", "9:16", transition="cut")
+        self.assertTrue(list((self.root / "final" / ".norm").glob(f"*-{NORM_TAG}.mp4")))
+        # the intermediate keeps far more detail than the deliverable made from the same parts
+        self.assertGreater(master.stat().st_size, deliver.stat().st_size)
+        done = finish_video(master, self.root / "final" / "f.mp4", aspect="9:16", upscale=True)
+        for path in (deliver, cut, done):
+            self.assertEqual(stream_fields(path), {"profile": "High", "pix_fmt": "yuv420p"}, path.name)
 
     def test_ad_end_card_holds_the_last_frame(self) -> None:
         ep = join_clips([self.clip("ad1", seconds=3)], self.root / "final" / "ad-raw.mp4", "9:16")

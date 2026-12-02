@@ -144,6 +144,17 @@ class QcTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nhảy hình"):
             check(clip)
 
+    def test_prompt_asking_for_b_roll_keeps_its_cuts(self) -> None:
+        clip = self._cuts(3)
+        info = check(clip, cuts_ok=True)               # podcast + B-roll: the cuts are the brief
+        self.assertGreater(info.seconds, 2.0)
+        self.assertFalse(qc.flawed_clip(clip))
+        self.assertTrue(qc.wants_cuts("phong cách luxury podcast kết hợp B-Roll minh họa cao cấp"))
+        self.assertTrue(qc.wants_cuts("a quick montage of the city"))
+        for calm in ("Một cảnh liền mạch, không nhiều cảnh rời rạc", "không cắt cảnh đột ngột",
+                     "không có B-roll", "no montage", "Méo ngủ bên cửa sổ", ""):
+            self.assertFalse(qc.wants_cuts(calm), calm)
+
     def test_soft_flaw_rejects_once_then_keeps_the_clip_flagged(self) -> None:
         """Noise/flicker/cut limits are uncalibrated on real Muse clips: re-render a job once,
         then keep it (quota) but flag it so the next scene does not chain from it."""

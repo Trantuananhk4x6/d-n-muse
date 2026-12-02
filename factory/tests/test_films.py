@@ -102,6 +102,15 @@ class FilmTest(unittest.TestCase):
         fresh = scene_specs(self.lib, self.film(chain=False))[1].prompt      # a new shot: the written look
         self.assertIn("cố định cả phim (cùng màu, kiểu, chất liệu ở mọi cảnh): tóc dài, áo dài trắng", fresh)
 
+    def test_takes_per_scene_adds_the_missing_takes_once(self) -> None:
+        film = self.film(chain=False)
+        self.assertEqual(films.ensure_takes(self.lib, film["id"], 3), 4)      # 2 scenes x 2 extra takes
+        self.assertEqual(films.ensure_takes(self.lib, film["id"], 3), 0)      # already there
+        scenes = self.lib.film(film["id"])["episodes"][0]["scenes"]
+        self.assertEqual(scenes[0]["takes"], [f"{films.base_job(1, scenes[0])}-b2", f"{films.base_job(1, scenes[0])}-b3"])
+        jobs = {s.job_id for s in scene_specs(self.lib, self.lib.film(film["id"]))}
+        self.assertEqual(len(jobs), 6)                                          # every take is rendered
+
     # ---- scene prompts / specs
     def test_scene_prompts_carry_faces_dialogue_and_groups(self) -> None:
         specs = scene_specs(self.lib, self.film(chain=False))

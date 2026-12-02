@@ -34,6 +34,9 @@ CUT_SCORE = 10.0      # scdet threshold (0-100); ffmpeg's default
 EDGE_SECONDS = 0.3    # cuts this close to the start/end are encoder hiccups, not jumps
 DARK_LUMA = 20.0      # frames darker than this are fades/black, not flicker
 MAX_SOFT_REJECTS = 1  # noise/flicker/cut re-renders per job (<job>.qc.json); then keep it, flagged
+# A prompt asking for several shots (podcast + B-roll, montage) wants inner cuts: they are the brief.
+MONTAGE_RE = re.compile(r"(?<!\w)(?:b[- ]?roll|montage|multi[- ]?shot|cắt xen|cut ?to)(?!\w)", re.IGNORECASE)
+NEGATION_RE = re.compile(r"(?:không|no|without)\W+(?:\w+\W+)?$", re.IGNORECASE)
 
 
 def _intervals(starts: list[float], ends: list[float], total: float) -> float:
@@ -134,8 +137,15 @@ def analyse(path: Path) -> dict:
     }
 
 
-def check(path: Path, min_seconds: float = 2.0) -> VideoInfo:
-    """Runner verify hook: VideoInfo if the clip is usable, else ValueError with the reason."""
+def wants_cuts(prompt: str) -> bool:
+    """True when the prompt itself asks for B-roll / montage / several shots ("không B-roll" does not)."""
+    return any(not NEGATION_RE.search(prompt[max(0, m.start() - 20):m.start()])
+               for m in MONTAGE_RE.finditer(prompt or ""))
+
+
+def check(path: Path, min_seconds: float = 2.0, cuts_ok: bool = False) -> VideoInfo:
+    """Runner verify hook: VideoInfo if the clip is usable, else ValueError with the reason.
+    `cuts_ok` (the prompt wants several shots, see wants_cuts) lets inner cuts through."""
     report = analyse(path)
     if report["seconds"] < min_seconds:
         raise ValueError(f"video chỉ dài {report['seconds']:.1f} giây")
@@ -143,7 +153,7 @@ def check(path: Path, min_seconds: float = 2.0) -> VideoInfo:
         raise ValueError("gần như toàn màn hình đen")
     if report["frozen_ratio"] > FROZEN_LIMIT:
         raise ValueError("gần như đứng hình, không chuyển động")
-    flaw = soft_flaw(report)
+    flaw = soft_flaw({**report, "cuts": None} if cuts_ok else report)
     sidecar = path.with_suffix(".qc.json")
     rejected = _rejected(sidecar)
     reject = flaw is not None and rejected < MAX_SOFT_REJECTS

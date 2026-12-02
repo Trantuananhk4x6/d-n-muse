@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/static/campaign.css">
   <link rel="stylesheet" href="/static/remix.css">
   <link rel="stylesheet" href="/static/music.css">
+  <link rel="stylesheet" href="/static/queue.css">
 </head>
 <body>
   <div class="app">
@@ -52,6 +53,10 @@
         <a href="#quang-cao" data-view="quang-cao">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4a1 1 0 0 0 1 1h2l5 4V5L7 9H5a1 1 0 0 0-1 1z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/></svg>
           <span>Quảng cáo</span>
+        </a>
+        <a href="#hang-doi" data-view="hang-doi">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7"/><circle cx="18" cy="16" r="3.2"/><path d="M18 14.6v1.6l1 .8"/></svg>
+          <span>Hàng đợi</span><span class="nav-badge" id="queue-badge" hidden></span>
         </a>
         <a href="#thu-vien" data-view="thu-vien">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/></svg>
@@ -422,6 +427,12 @@
         </div>
       </dialog>
 
+      <!-- Hàng đợi -->
+      <section class="view" id="view-hang-doi" aria-labelledby="h-queue" hidden>
+        <h1 id="h-queue" class="title">Hàng đợi</h1>
+        <div id="queue-root"></div>
+      </section>
+
       <!-- Thư viện -->
       <section class="view" id="view-thu-vien" aria-labelledby="h-lib" hidden>
         <h1 id="h-lib" class="title">Thư viện</h1>
@@ -506,6 +517,7 @@
         <div class="seg" id="film-mode" role="radiogroup" aria-label="Nguồn kịch bản">
           <button type="button" role="radio" data-mode="idea" aria-checked="true">Ý tưởng</button>
           <button type="button" role="radio" data-mode="script" aria-checked="false">Kịch bản của tôi</button>
+          <button type="button" role="radio" data-mode="novel" aria-checked="false">Tiểu thuyết</button>
           <button type="button" role="radio" data-mode="ad" aria-checked="false">Quảng cáo</button>
         </div>
       </div>
@@ -547,6 +559,17 @@
         <span>Kịch bản <label class="file-link">mở file .txt<input type="file" id="script-file" accept=".txt,text/plain" hidden></label></span>
         <textarea name="script_text" rows="9" placeholder="Tập 1&#10;Cảnh 1. Quán cà phê, sáng. Lan bước vào…&#10;LAN: Anh vẫn nhớ em à?"></textarea>
         <span class="hint">Muse giữ nguyên tình tiết và lời thoại, chỉ chia cảnh và thêm góc máy. Ghi "Tập 1", "Tập 2"… để tách tập.</span>
+      </div>
+      <div class="novel-block" id="novel-block" hidden>
+        <div class="field">
+          <span>Truyện <label class="file-link">mở file .txt, .docx, .pdf, .epub<input type="file" id="novel-file" accept=".txt,.md,.docx,.pdf,.epub" hidden></label></span>
+          <textarea name="novel_text" rows="8" placeholder="Dán truyện vào đây. Ghi &quot;Chương 1&quot;, &quot;Chương 2&quot;… để mỗi chương thành một tập."></textarea>
+          <span class="hint" id="novel-file-name" hidden></span>
+        </div>
+        <div class="field"><span>Mỗi chương thành một tập dài khoảng</span><div class="chips" id="novel-minutes-chips"></div></div>
+        <p class="estimate" id="novel-estimate" aria-live="polite"></p>
+        <label class="check"><input type="checkbox" name="rights"> Tôi có quyền chuyển thể truyện này (tôi là tác giả, đã được tác giả cho phép, hoặc truyện đã hết thời hạn bản quyền).</label>
+        <span class="hint">AI đọc từng chương, giữ đúng sự kiện và lời thoại gốc, lập bộ nhân vật, ngoại hình, giọng nói và bối cảnh dùng chung cho cả truyện, rồi chia cảnh quay cho từng tập.</span>
       </div>
       <div class="field" id="genre-field"><span>Thể loại</span><div class="chips" id="genre-chips"></div></div>
       <div class="field"><span>Phong cách</span><div class="chips" id="style-chips"></div></div>

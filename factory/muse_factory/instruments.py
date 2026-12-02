@@ -1,5 +1,5 @@
 """Real instruments for the music engine: a small curated set of CC0 recordings (Versilian
-Studios' VCSL and VSCO 2 Community Edition: upright piano, string sections, pizzicato, harp,
+Studios' VCSL and VSCO 2 Community Edition: upright piano, string sections, pizzicato, harp, flute, horn,
 glockenspiel, đàn tranh, snare, hi-hat, claps, shaker, toms, cymbals, timpani).
 
 `install` downloads it once (~160 MB from GitHub, kept as ~30 MB of mono 24 kHz WAV under
@@ -27,12 +27,12 @@ FOLDER_NAME = "nhac-cu"
 LICENSE = "CC0 1.0 — Versilian Studios VCSL và VSCO 2 Community Edition"
 REPOS = {"vcsl": "https://raw.githubusercontent.com/sgossner/VCSL/master/",
          "vsco": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/master/"}
-MAX_SECONDS = {"violins": 8.0, "cellos": 8.0, "piano": 6.0, "tranh": 5.0, "harp": 5.0, "crash": 4.0,
+MAX_SECONDS = {"violins": 8.0, "cellos": 8.0, "flute": 6.0, "horn": 6.0, "piano": 6.0, "tranh": 5.0, "harp": 5.0, "crash": 4.0,
                "swell": 3.0, "timpani": 4.0, "bassdrum": 3.0}
 DEFAULT_SECONDS = 3.0
-# VSCO strings, the đàn tranh and the glockenspiel name their notes an octave below the pitch they
+# VSCO strings, woodwinds, horn, the đàn tranh and the glockenspiel name their notes an octave below the pitch they
 # sound (measured with an FFT pitch check of every converted sample: +12.0 semitones median)
-OCTAVE_FIX = {"violins": 12, "cellos": 12, "pizz": 12, "tranh": 12, "glock": 12}
+OCTAVE_FIX = {"violins": 12, "cellos": 12, "pizz": 12, "tranh": 12, "glock": 12, "flute": 12, "horn": 12}
 SIZE_MB = 160
 # how long each one-shot rings in a song: the recordings carry long room tails (a closed hi-hat
 # of 1.5 s), which smear into a wash once several hits overlap
@@ -69,6 +69,15 @@ PITCHED = {
         "KSHarp_D4_mf.wav", "KSHarp_D6_mf.wav", "KSHarp_D7_f.wav", "KSHarp_E1_f.wav", "KSHarp_E3_mf.wav",
         "KSHarp_E5_mf.wav", "KSHarp_F2_mf.wav", "KSHarp_F4_mf.wav", "KSHarp_F6_mf.wav", "KSHarp_F7_f.wav",
         "KSHarp_G1_mp.wav", "KSHarp_G3_mf.wav", "KSHarp_G5_mf.wav",
+    )),
+    "flute": ("vsco", "Woodwinds/Flute/susvib", (
+        "LDFlute_susvib_A3_v1_1.wav", "LDFlute_susvib_A4_v1_1.wav", "LDFlute_susvib_A5_v1_1.wav",
+        "LDFlute_susvib_C4_v1_1.wav", "LDFlute_susvib_C5_v1_1.wav", "LDFlute_susvib_C6_v1_1.wav",
+        "LDFlute_susvib_E4_v1_1.wav", "LDFlute_susvib_E5_v1_1.wav",
+    )),
+    "horn": ("vsco", "Brass/F Horn/sus", (
+        "MOHorn_sus_A#1_v2_1.wav", "MOHorn_sus_A2_v2_1.wav", "MOHorn_sus_C1_v2_1.wav", "MOHorn_sus_C3_v2_1.wav",
+        "MOHorn_sus_D#1_v2_1.wav", "MOHorn_sus_D2_v2_1.wav", "MOHorn_sus_F2_v2_1.wav", "MOHorn_sus_G1_v2_1.wav",
     )),
     "glock": ("vsco", "Percussion/Glock", (
         "glock_medium_C5.wav", "glock_medium_C6.wav", "glock_medium_C7.wav", "glock_medium_G4.wav",
@@ -154,10 +163,17 @@ def ready() -> bool:
     return bool(_manifest().get("complete"))
 
 
+def missing() -> list[str]:
+    """Instruments added to the set after it was downloaded (fetched by installing again)."""
+    data = _manifest()
+    have = set(data.get("pitched") or {}) | set(data.get("hits") or {})
+    return [k for k in (*PITCHED, *HITS) if k not in have] if data.get("complete") else []
+
+
 def status() -> dict:
     data = _manifest()
     return {"ready": bool(data.get("complete")), "instruments": sorted(data.get("pitched") or {}),
-            "hits": sorted(data.get("hits") or {}), "license": LICENSE, "size_mb": SIZE_MB}
+            "hits": sorted(data.get("hits") or {}), "missing": missing(), "license": LICENSE, "size_mb": SIZE_MB}
 
 
 def _jobs() -> list[tuple[str, str, str, str]]:

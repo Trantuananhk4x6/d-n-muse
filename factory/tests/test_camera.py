@@ -57,6 +57,17 @@ class QuickCameraTest(QuickCastTest):
         self.assertNotIn("film", short)                       # one clip: nothing to split
 
 
+    def test_requests_in_the_same_second_get_their_own_jobs(self) -> None:
+        ids = [self.studio.quick({"prompt": f"Bình minh trên biển, cảnh {i}", "duration": 10})["ids"][0] for i in range(3)]
+        self.assertEqual(len(set(ids)), 3)                     # used to share one id: each replaced the last
+        store = Store(self.settings.db_path)
+        try:
+            prompts = {r.job_id: r.spec.prompt for r in store.rows(QUICK)}
+        finally:
+            store.close()
+        self.assertEqual([prompts[i] for i in ids], [f"Bình minh trên biển, cảnh {i}" for i in range(3)])
+
+
 del QuickCastTest   # run its own tests once, from test_quick_cast
 
 if __name__ == "__main__":

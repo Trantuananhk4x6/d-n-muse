@@ -217,10 +217,13 @@ $("#player").addEventListener("click", (e) => { if (e.target === e.currentTarget
 // Library characters as chips. A chip lights up by itself when its name is in the prompt
 // ("Lan", "@Lan"): the server recognises the same names and attaches that face.
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const nameRe = (name) => new RegExp(`(^|[^\\p{L}\\p{N}_])@?${escRe(name)}(?![\\p{L}\\p{N}_])`, "iu");
+// same rule as characters.find_cast: written as a name (same capitals), or "@name" in any case,
+// because Vietnamese names are also ordinary words ("ngữ điệu linh hoạt", "thông minh")
+const nameRe = (name, flags) => new RegExp(`(^|[^\\p{L}\\p{N}_])${escRe(name)}(?![\\p{L}\\p{N}_])`, flags);
+const mentions = (name, text) => nameRe(name, "u").test(text) || nameRe("@" + name, "iu").test(text);
 export function castPicker(box, picked, { text = () => "", onChange = () => {}, empty = "" } = {}) {
   let chars = null;
-  const named = (c) => c.name.trim().length >= 2 && nameRe(c.name.trim()).test(text() || "");
+  const named = (c) => c.name.trim().length >= 2 && mentions(c.name.trim(), text() || "");
   const render = () => {
     if (!chars) return;
     for (const id of [...picked]) if (!chars.some((c) => c.id === id)) picked.delete(id);   // deleted since

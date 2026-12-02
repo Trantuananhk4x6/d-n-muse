@@ -8,8 +8,9 @@ import { initBatch, loadDraft, refreshMedia, reloadBatchCast } from "./batch.js"
 import { refreshCampaigns } from "./campaign.js";
 import { initRemix } from "./remix.js";
 import { refreshMusic, reloadMusicCast } from "./music.js";
+import { refreshQueue, queueBadge } from "./queue.js";
 
-const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "nhac", "quang-cao", "thu-vien", "tai-khoan"];
+const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "nhac", "quang-cao", "hang-doi", "thu-vien", "tai-khoan"];
 
 const state = {
   view: "tao",
@@ -51,6 +52,7 @@ async function refreshOverview() {
   try {
     state.overview = await api("/api/overview");
     Object.assign(titles, state.overview.titles || {});
+    queueBadge(state.overview);
   } catch (e) {
     state.overview = { server: { ok: false, error: e.message }, batches: [] };
   }
@@ -591,6 +593,7 @@ async function refreshView() {
   else if (state.view === "kho-mau") await refreshSamples();
   else if (state.view === "quang-cao") await refreshCampaigns(state.arg);
   else if (state.view === "nhac") await refreshMusic();
+  else if (state.view === "hang-doi") await refreshQueue();
 }
 let mediaLoaded = false;   // tray loads once; uploads refresh it themselves
 let ticking = false;

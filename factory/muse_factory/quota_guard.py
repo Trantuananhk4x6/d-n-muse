@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from .client import ApiError, MuseClient
+from .errors import REGION_RE
 from .jsonfile import read_json, write_json
 
 RECHECK = 60.0              # retry this soon while another account still has quota
@@ -82,6 +83,11 @@ class QuotaGuard:
                 if aid in parked and a.get("enabled", True):
                     parked.pop(aid)               # switched back on by hand: the user decides
                     self.woke[aid] = now
+                elif aid in parked and self.health({**a, "enabled": True}, now)["state"] != "limit":
+                    if self._enable(aid, True):   # its note no longer says "out of quota" (a misread
+                        parked.pop(aid)           # note parked it): render with it again right away
+                        self.woke[aid] = now
+                        a = {**a, "enabled": True}
                 if not aid or aid in parked or not a.get("enabled", True):
                     continue
                 state = self.health(a, now)["state"]
@@ -103,6 +109,8 @@ class QuotaGuard:
     def _until(account: dict, now: float) -> float:
         note = str(account.get("note") or "")
         checked = float(account.get("checked_at") or now)
+        if REGION_RE.search(note):            # the account may not make videos here: a lasting limit
+            return now + DAILY
         if re.search(r"24\s*(giờ|h|hours?|小时)", note):
             return max(now + RECHECK, checked + DAILY)
         return now + UNKNOWN_PARK

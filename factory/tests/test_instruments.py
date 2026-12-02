@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import array
 import shutil
 import subprocess
 import tempfile
@@ -83,6 +84,38 @@ class InstallTest(unittest.TestCase):
             instruments.install(self.root, fetch=fetch)
         self.assertEqual(len(calls), 1)
         self.assertIn("Upright%20Nr1", calls[0])                     # spaces quoted in the URL
+
+
+class ArrangementTest(unittest.TestCase):
+    def test_chords_change_with_the_smallest_moves(self) -> None:
+        c = synth.voicing(0, (0, 4, 7))
+        g = synth.lead_voicing(c, 7, (0, 4, 7))
+        self.assertEqual(sorted(m % 12 for m in g), [2, 7, 11])            # still G major
+        self.assertLessEqual(sum(abs(a - b) for a, b in zip(g, c)), 3)    # G stays, C->B, E->D
+
+    def test_melody_is_singable_and_comes_home(self) -> None:
+        import random
+        bars = [{0, 4, 7}, {7, 11, 2}, {9, 0, 4}, {5, 9, 0}] * 2         # I V vi IV in C
+        line = synth.phrase_melody(random.Random(5), synth.SCALES["major"], 0, bars, 76, busy=True)
+        self.assertEqual(line[-1][2] % 12, 0)                              # ends on the tonic
+        for at, _length, m in line:                                        # strong beats on chord tones
+            if at % 4 in (0, 2):
+                self.assertIn(m % 12, bars[int(at // 4)], (at, m))
+        leaps = [abs(b[2] - a[2]) for a, b in zip(line, line[1:])]
+        self.assertLessEqual(max(leaps), 9)                                # no wild jumps
+        self.assertTrue(all(62 <= m <= 91 for _a, _l, m in line))          # stays in the lead's range
+        again = synth.phrase_melody(random.Random(5), synth.SCALES["major"], 0, bars, 76, busy=True)
+        self.assertEqual(line, again)                                      # a chorus sings the same line
+
+    def test_hall_impulse_has_unit_energy(self) -> None:
+        import wave
+        with tempfile.TemporaryDirectory() as tmp:
+            path = synth.reverb_ir(Path(tmp) / "hall.wav", seconds=0.5)
+            with wave.open(str(path)) as w:
+                self.assertEqual((w.getnchannels(), w.getframerate()), (2, synth.SR))
+                data = array.array("h", w.readframes(w.getnframes()))
+        left = [x / 32767 for x in data[0::2]]
+        self.assertAlmostEqual(sum(x * x for x in left), 1.0, delta=0.02)
 
 
 class StylesTest(unittest.TestCase):

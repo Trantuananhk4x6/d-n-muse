@@ -26,6 +26,7 @@ const variantLetter = (i) => String.fromCharCode(65 + i);
 const isAd = (f) => f?.kind === "ad";
 const TRANSITIONS = [["auto", "Thông minh"], ["fade", "Hoà tan"], ["black", "Mờ đen"], ["slide", "Trượt"], ["cut", "Cắt thẳng"]];
 const SUBTITLES = [["burn", "In lên video"], ["file", "File SRT"], ["none", "Không"]];
+const LOOK_CHOICES = [["dien-anh", "Điện ảnh ấm"], ["lanh", "Điện ảnh lạnh"], ["tu-nhien", "Tự nhiên"], ["off", "Không chỉnh"]];
 const LENGTHS = [[1, "1 phút"], [3, "3 phút"], [5, "5 phút"], [10, "10 phút"], [30, "30 phút"], [60, "1 tiếng"],
                  [120, "2 tiếng"], ["other", "Số phút khác"]];
 const SPLITS = [["auto", "Muse tự chia"], ["ep1", "~1 phút/tập"], ["ep2", "~2 phút/tập"], ["ep3", "~3 phút/tập"],
@@ -34,7 +35,7 @@ const SPLIT_MINUTES = { auto: 2, ep1: 1, ep2: 2, ep3: 3, ep5: 5 };
 const FREE_SCENES_PER_WEEK = 35;   // ~2-3 % of the weekly allowance per 10 s clip on the Free plan
 const SCENE_SECONDS = 9.7;         // a 10 s clip after trims + cross-dissolve
 const MAX_TOTAL = 60 * 30;
-const form = { style: "dien-anh", aspect: "9:16", cast: new Set(), minutes: 3, split: "auto", accounts: 1,
+const form = { style: "dien-anh", aspect: "9:16", cast: new Set(), minutes: 3, split: "auto", accounts: 1, novelMinutes: 2,
                sample: null, genre: "", mode: "idea",
                tone: "chan-thuc", framework: "auto", seconds: 30, variants: 3 };
 let productImgs = [];                // data URLs for the ad's product photos
@@ -251,6 +252,11 @@ function characterCard(c) {
         h("button", { class: "btn sm ghost", type: "button", text: "Phân tích lại mặt", disabled: c.busy,
           onclick: () => charPost(c, "analyze", {}, "Đã phân tích lại ảnh") })),
       faceSection(c),
+      (c.kind || "nguoi") === "nguoi" ? h("label", { class: "char-consent" },
+        h("input", { type: "checkbox", checked: !!c.face_consent,
+          onchange: (e) => charPost(c, "save", { face_consent: e.target.checked },
+            e.target.checked ? "Đã cho phép ghép mặt thật" : "Đã tắt ghép mặt thật") }),
+        h("span", { text: "Tôi có quyền dùng khuôn mặt này (cho phép ghép mặt thật vào video)" })) : null,
       details,
       h("div", { class: "char-foot" },
         h("button", { class: "btn sm ghost char-delete", type: "button", text: "Xoá nhân vật",
@@ -266,7 +272,7 @@ export async function refreshCharacters(force = false) {
       && document.activeElement.matches("textarea, select, input:not([type=file])")) return;
   const fresh = renderOnce(box, JSON.stringify(list.map((c) => [c.id, c.sheet_status, c.busy, c.sheet_url,
     (c.images || []).map((i) => [i.url, i.score]), c.voice_url, c.voice_from, c.description, c.voice_desc, c.kind,
-    c.angles_stale, c.face])), () => list.length
+    c.angles_stale, c.face, c.face_consent])), () => list.length
     ? list.map(characterCard)
     : [h("div", { class: "empty" }, h("strong", { text: "Chưa có nhân vật" }),
         "Thêm ảnh gương mặt, Muse vẽ thêm các góc và giữ đúng mặt trong mọi cảnh.")]);
@@ -381,12 +387,15 @@ function renderFilmForm() {
   const ad = form.mode === "ad";
   $("#idea-field").hidden = form.mode !== "idea";
   $("#script-field").hidden = form.mode !== "script";
+  $("#novel-block").hidden = form.mode !== "novel";
   $("#length-block").hidden = form.mode !== "idea";
+  chips($("#novel-minutes-chips"), NOVEL_MINUTES, form.novelMinutes, (k) => { form.novelMinutes = k; novelPreview(); });
   $("#ad-block").hidden = !ad;
   $("#genre-field").hidden = ad;
   $("#title-label").textContent = ad ? "Tên quảng cáo (tuỳ chọn)" : "Tên phim";
   $("#film-form").elements.title.placeholder = ad ? "Để trống: Quảng cáo + tên sản phẩm" : "Hẹn ước dưới mưa";
-  $("#film-submit").textContent = ad ? "Viết quảng cáo" : form.mode === "script" ? "Chia cảnh kịch bản" : "Viết kịch bản";
+  $("#film-submit").textContent = ad ? "Viết quảng cáo" : form.mode === "script" ? "Chia cảnh kịch bản"
+    : form.mode === "novel" ? "Chuyển thể truyện" : "Viết kịch bản";
   chips($("#ad-tone-chips"), AD_TONES, form.tone, (k) => { form.tone = k; });
   chips($("#ad-framework-chips"), AD_FRAMEWORKS, form.framework, (k) => { form.framework = k; });
   chips($("#ad-seconds-chips"), AD_SECONDS, form.seconds, (k) => { form.seconds = k; });
@@ -488,6 +497,39 @@ document.querySelectorAll("#film-mode [data-mode]").forEach((b) =>
     else if (was === "ad" && form.mode !== "ad" && form.style === "quang-cao") form.style = "dien-anh";
     renderFilmForm();
   }));
+// ---- novel adaptation: pasted text or a file, previewed (chapters, episodes, minutes) before any Muse call
+const NOVEL_MINUTES = [[1, "1 phút"], [2, "2 phút"], [3, "3 phút"], [5, "5 phút"]];
+let novelFile = null;   // {name, data} as a data URL
+let novelTimer = 0;
+function novelBody() {
+  const text = String($("#film-form").elements.novel_text.value || "").trim();
+  return novelFile ? { novel_file: novelFile } : text ? { novel_text: text } : null;
+}
+function novelPreview() {
+  clearTimeout(novelTimer);
+  novelTimer = setTimeout(async () => {
+    const out = $("#novel-estimate"), body = novelBody();
+    if (!body) { out.textContent = ""; return; }
+    try {
+      const r = await api("/api/novel/preview", { ...body, minutes_per_chapter: form.novelMinutes });
+      out.textContent = `${r.chapters} chương${r.episodes < r.chapters ? `, gộp thành ${r.episodes} tập` : ` thành ${r.episodes} tập`}, `
+        + `${r.scenes} cảnh, khoảng ${r.minutes} phút phim (${r.chars.toLocaleString("vi-VN")} chữ).`
+        + (r.titles.length ? ` Mở đầu: ${r.titles.slice(0, 3).join("; ")}.` : "");
+    } catch (e) { out.textContent = e.message; }
+  }, 400);
+}
+$("#film-form").elements.novel_text.addEventListener("input", () => { novelFile = null; $("#novel-file-name").hidden = true; novelPreview(); });
+$("#novel-file").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  if (f.size > 25 * 1024 * 1024) { toast("File truyện tối đa 25 MB", true); return; }
+  const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(f); });
+  novelFile = { name: f.name, data };
+  $("#film-form").elements.novel_text.value = "";
+  const tag = $("#novel-file-name"); tag.hidden = false; tag.textContent = `Đã chọn file: ${f.name}`;
+  if (!$("#film-form").elements.title.value) $("#film-form").elements.title.value = f.name.replace(/\.[^.]+$/, "").slice(0, 80);
+  novelPreview();
+});
 $("#script-file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; e.target.value = "";
   if (f) $("#film-form").elements.script_text.value = await f.text();
@@ -501,7 +543,8 @@ $("#new-film-btn").addEventListener("click", async () => {
   try { sampleFolders = (await api("/api/samples")).folders.filter((f) => f.samples.some((s) => s.status === "ready")); }
   catch { sampleFolders = []; }
   if (!genres.length) { try { genres = (await api("/api/films")).genres || []; } catch { genres = []; } }
-  Object.assign(form, { sample: null, genre: "", mode: "idea", cast: new Set(), minutes: 3, split: "auto",
+  novelFile = null; $("#novel-file-name").hidden = true; $("#novel-estimate").textContent = "";
+  Object.assign(form, { sample: null, genre: "", mode: "idea", cast: new Set(), minutes: 3, split: "auto", novelMinutes: 2,
                         tone: "chan-thuc", framework: "auto", seconds: 30, variants: 3 });
   productImgs = [];
   $("#film-form").reset(); renderFilmForm();
@@ -512,6 +555,7 @@ $("#film-form").addEventListener("submit", async (e) => {
   const fd = new FormData(e.target);
   if (form.mode === "ad") { submitAd(fd, e.submitter); return; }
   if (!String(fd.get("title") || "").trim()) { e.target.elements.title.focus(); toast("Đặt tên phim trước", true); return; }
+  if (form.mode === "novel") { submitNovel(fd, e.submitter); return; }
   const script = form.mode === "script" ? String(fd.get("script_text") || "").trim() : "";
   if (form.mode === "script" && !script) { toast("Dán kịch bản vào trước", true); return; }
   const btn = e.submitter; btn.disabled = true;
@@ -526,6 +570,19 @@ $("#film-form").addEventListener("submit", async (e) => {
   if (res) { $("#film-dialog").close(); location.hash = `#phim/${res.id}`; }
 });
 document.querySelectorAll("dialog [data-close]").forEach((b) => b.addEventListener("click", () => b.closest("dialog").close()));
+
+async function submitNovel(fd, btn) {
+  const book = novelBody();
+  if (!book) { toast("Dán truyện hoặc mở file truyện trước", true); return; }
+  if (fd.get("rights") !== "on") { toast("Hãy xác nhận bạn có quyền chuyển thể truyện này", true); return; }
+  btn.disabled = true;
+  const res = await post("/api/films", { ...book, rights: true, minutes_per_chapter: form.novelMinutes,
+    title: fd.get("title"), genre: form.genre, style: form.style, aspect: form.aspect, sample_folder: form.sample,
+    cast: [...form.cast], chain: fd.get("chain") === "on", chain_tail: fd.get("chain_tail") === "on",
+    auto_render: fd.get("auto_render") === "on" }, "AI đang đọc truyện và chuyển thể từng chương");
+  btn.disabled = false;
+  if (res) { $("#film-dialog").close(); location.hash = `#phim/${res.id}`; }
+}
 
 async function submitAd(fd, btn) {
   const product = String(fd.get("ad_product") || "").trim();
@@ -817,6 +874,14 @@ function postPanel(f) {
     h("summary", { text: "Hậu kỳ" }),
     h("div", { class: "panel-body post" },
       row("Chuyển cảnh", TRANSITIONS, "transition"),
+      h("div", { class: "post-row" }, h("span", { class: "post-label", text: "Số bản mỗi cảnh" }),
+        h("div", { class: "post-stack" },
+          h("div", { class: "chips" }, [[1, "1 bản"], [2, "2 bản"], [3, "3 bản"]].map(([n, l]) =>
+            h("button", { type: "button", class: "chip", "aria-pressed": (f.takes_per_scene || 1) === n, text: l,
+              onclick: async () => { await post(`/api/films/${f.id}/post`, { takes_per_scene: n },
+                n > 1 ? `Lần dựng tới mỗi cảnh dựng ${n} bản, tự giữ bản điểm cao nhất` : "Mỗi cảnh dựng 1 bản"); tickDetail(); } }))),
+          h("span", { class: "hint", text: "Nhiều bản tốn gấp nhiều lượt Muse nhưng mặt và hình đẹp hơn: hệ thống chấm điểm và tự giữ bản tốt nhất." }))),
+      row("Màu phim", LOOK_CHOICES, "look"),
       row("Phụ đề", SUBTITLES, "subtitles"),
       h("div", { class: "post-row" }, h("span", { class: "post-label", text: "Tuỳ chọn" }),
         h("div", { class: "chips" }, isAd(f) ? toggle("Thẻ CTA cuối video", "cta_card") : toggle("Tên tập đầu video", "title_card"),
@@ -1000,16 +1065,31 @@ function buildDetail(f) {
 }
 
 // ---------- film detail: live status (never touches the editable fields) ----------
+// take scoreboard (scoring.take_report): 0-100, face + picture, with the reasons it lost points
+function scoreBadge(st) {
+  const s = st?.score;
+  if (!s) return null;
+  const tone = s.score >= 75 ? "hi" : s.score >= 50 ? "mid" : "lo";
+  return h("span", { class: `take-score s-${tone}`, text: String(s.score),
+    title: `Điểm ${s.score}/100: mặt ${s.face}/60, hình ${s.picture}/40` + (s.notes.length ? ` (${s.notes.join(", ")})` : "") });
+}
+
+function chosenJob(f, sid, e) {
+  const scene = sceneMeta(sid);
+  return scene?.pick || f.auto_pick?.[sid] || baseJob(e, sid);
+}
+
 function thumb(f, sid, e) {
   const scene = sceneMeta(sid);
   const base = f.scene_state[baseJob(e, sid)];
-  const chosen = scene?.pick ? f.scene_state[scene.pick] || base : base;
+  const chosen = f.scene_state[chosenJob(f, sid, e)] || base;
   const key = f.keyframes?.[sid];
   const st = chosen?.status;
   const stale = base?.stale ? h("span", { class: "stale", text: "Đã sửa" }) : null;
   if (st === "done" && chosen.url) {
     return h("button", { class: "scene-thumb", "data-aspect": f.aspect, type: "button", "aria-label": "Xem cảnh",
-      onclick: () => openPlayer({ id: sid, url: chosen.url, prompt: scene?.shot || "" }) }, videoEl(chosen.url), stale);
+      onclick: () => openPlayer({ id: sid, url: chosen.url, prompt: scene?.shot || "" }) }, videoEl(chosen.url), stale,
+      scoreBadge(chosen));
   }
   const label = st === "running" ? "Đang dựng" : st === "failed" ? "Lỗi" : st === "pending" ? "Chờ" : key ? "" : "Chưa dựng";
   return h("div", { class: "scene-thumb" + (st === "running" ? " developing" : st === "failed" ? " failed" : ""),
@@ -1021,7 +1101,7 @@ function thumb(f, sid, e) {
 function tools(f, sid, e, cast) {
   const scene = sceneMeta(sid);
   const base = f.scene_state[baseJob(e, sid)];
-  const chosen = scene?.pick ? f.scene_state[scene.pick] || base : base;
+  const chosen = f.scene_state[chosenJob(f, sid, e)] || base;
   const speakerIsCast = scene?.speaker && cast.some((c) => c.name === scene.speaker);
   const busy = base?.status === "running" || base?.status === "pending";
   const out = [
@@ -1053,14 +1133,16 @@ function takes(f, sid, e) {
   const list = scene?.takes || [];
   if (!list.length) return [];
   const jobs = [baseJob(e, sid), ...list];
-  const current = scene.pick || jobs[0];
-  return [h("span", { class: "takes-label", text: "Bản" }), ...jobs.map((job, i) => {
+  const current = scene.pick || f.auto_pick?.[sid] || jobs[0];
+  const auto = !scene.pick && f.auto_pick?.[sid];
+  return [h("span", { class: "takes-label", text: auto ? "Bản (tự chọn bản điểm cao)" : "Bản" }), ...jobs.map((job, i) => {
     const st = f.scene_state[job];
     const done = st?.status === "done" && st.url;
     const pick = h("button", { type: "button", class: "take" + (done ? "" : " waiting"), "aria-pressed": job === current,
-      title: done ? "Chọn bản này cho tập" : st?.status === "failed" ? shortError(st.error) : "Đang dựng",
-      onclick: () => { if (done && job !== current) sceneAction(sid, "pick", { job }, `Đã chọn bản ${i + 1}`); } },
-      done ? videoEl(st.url) : null, h("span", { text: String(i + 1) }));
+      title: done ? (job === current && auto ? "Bản điểm cao nhất, đang được dùng cho tập. Bấm bản khác để chọn tay"
+                     : "Chọn bản này cho tập") : st?.status === "failed" ? shortError(st.error) : "Đang dựng",
+      onclick: () => { if (done && (job !== current || auto)) sceneAction(sid, "pick", { job }, `Đã chọn bản ${i + 1}`); } },
+      done ? videoEl(st.url) : null, h("span", { text: String(i + 1) }), done ? scoreBadge(st) : null);
     if (i === 0) return pick;  // the base take cannot be removed
     return h("span", { class: "take-wrap" }, pick,
       h("button", { type: "button", class: "take-drop", "aria-label": `Bỏ bản ${i + 1}`, text: "×",
@@ -1080,7 +1162,7 @@ function updateStatus(f) {
                      ["[data-takes-for]", () => takes(f, sid, e)]];
       const scene = sceneMeta(sid);
       const sig = JSON.stringify([f.scene_state[baseJob(e, sid)], (scene?.takes || []).map((j) => f.scene_state[j]),
-        scene?.pick, f.keyframes?.[sid], scene?.speaker]);
+        scene?.pick, f.auto_pick?.[sid], f.keyframes?.[sid], scene?.speaker]);
       for (const [sel, build] of parts) {
         const box = $(sel, row);
         if (box && box.dataset.key !== sig) { box.dataset.key = sig; box.replaceChildren(...build()); }

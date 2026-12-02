@@ -226,6 +226,10 @@ Chỉ dùng video mẫu bạn có quyền sử dụng: video của mình, video 
   dùng thương mại thoải mái, không cần ghi nguồn.
 - Phong cách mới: **Dân tộc Việt (đàn tranh)** và **Piano mộc, sâu lắng**; "Điện ảnh" có thêm đàn hạc và timpani,
   "Vui tươi" dùng dây gảy và chuông. Chưa tải bộ nhạc cụ thì vẫn tạo được nhạc bằng tiếng tổng hợp như trước.
+- Sáng tác như nhạc sĩ: giai điệu theo câu 4 ô nhịp (câu hỏi, lặp lại, câu đáp, ngân kết), nốt mạnh rơi đúng
+  hợp âm, điệp khúc lặp đúng một giai điệu để dễ nhớ; hợp âm chuyển mượt (mỗi bè đi ít nhất); trống có nhấn phách,
+  snare lót và dồn trống cuối câu; mọi nhạc cụ chung một tiếng vang phòng; sáo dẫn giai điệu dòng dân tộc,
+  kèn horn cho dòng điện ảnh.
 
 ## Cài một lần
 

@@ -60,6 +60,11 @@ class ClassifyTest(unittest.TestCase):
             "没有可用账号，请先在管理页面导入 cookie": Verdict.FATAL,
             "HTTP 401: API key 无效": Verdict.FATAL,
             "账号额度不足": Verdict.WAIT_QUOTA,
+            # the account's page lost its upload button (2026-12-02): temporary, try again
+            "任务异常: 找不到上传控件，已停止生成": Verdict.RETRY,
+            # reading the quota failed: the account is fine, never park it
+            "额度查询失败: timeout": Verdict.RETRY,
+            "会话有效；额度读取失败": Verdict.RETRY,
             # Muse answers in words when the account's daily videos are used up (2026-12-01)
             "任务异常: 模型未生成媒体，仅返回文本: Video này chưa làm được, Thomas ạ, tài khoản đã hết lượt "
             "tạo video trong 24 giờ qua nên mình không thể thử lại ngay được.": Verdict.WAIT_QUOTA,

@@ -56,3 +56,20 @@ services:
     ports:
       - "127.0.0.1:${FACEQC_PORT:-18630}:18630"
     mem_limit: 1g
+
+  # Face swap (CPU, onnxruntime: YuNet + ArcFace + inswapper_128 + optional GFPGAN). The factory puts the
+  # real person's face back on rendered frames (it picks faces, tracks and smooths). Models are
+  # non-commercial research only (insightface). Optional: nothing else depends on it.
+  faceswap:
+    build: ./faceswap
+    image: muse-faceswap:local
+    container_name: muse-faceswap
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FACESWAP_PORT:-18640}:18640"
+    environment:
+      - FACESWAP_MODEL=${FACESWAP_MODEL:-inswapper_128_int8}   # inswapper_128 = fp32, ~3x slower
+      - FACESWAP_ENHANCER=${FACESWAP_ENHANCER:-}               # gfpgan_1.4 loads GFPGAN (+~0.6 GB)
+      - FACESWAP_THREADS=${FACESWAP_THREADS:-}                  # default min(8, cpus)
+    mem_limit: 1536m

@@ -20,12 +20,13 @@ _RULES: list[tuple[Verdict, re.Pattern[str]]] = [
         r"HTTP 401", re.I)),
     # Muse also says it in words (Vietnamese/English text instead of a video): before REJECTED,
     # or a daily-limit answer is "softened" and retried, burning attempts
-    (Verdict.WAIT_QUOTA, re.compile(r"额度|quota|rate.?limit|HTTP 429|hết lượt|giới hạn video|daily limit|"
+    # "额度查询失败 / 额度读取失败" = the quota could not be READ, not used up (parked a fresh account, 2026-12-02)
+    (Verdict.WAIT_QUOTA, re.compile(r"额度(?!查询失败|读取失败)|quota|rate.?limit|HTTP 429|hết lượt|giới hạn video|daily limit|"
                                     r"(?:chạm|đạt|vượt|hết)\s+(?:giới hạn|hạn mức)|"
                                     r"reached (?:your|the|a) (?:daily |video )?limit", re.I)),
     # an account Muse will not make videos for in this country/region (a lasting limit of that
     # account, not of the prompt): wait like a used-up account so another account can take it
-    (Verdict.WAIT_QUOTA, _REGION := re.compile(
+    (Verdict.WAIT_QUOTA, REGION_RE := re.compile(
         r"国家/地区|所在(?:的)?地区|không khả dụng[^.]{0,60}khu vực|ở khu vực của bạn|"
         r"not available in your (?:country|region)", re.I)),
     (Verdict.REJECTED, re.compile(
@@ -51,11 +52,13 @@ _VI: list[tuple[re.Pattern[str], str]] = [
      "Muse phản hồi quá chậm (đang quá tải). Thử lại sau ít phút."),
     (re.compile(r"没有可用(的生成)?账号|没有可用账号"), "Không còn tài khoản Muse dùng được. Vào Tài khoản để kiểm tra."),
     (re.compile(r"会话认证失败|登出|HTTP 401"), "Tài khoản Muse bị đăng xuất. Đăng nhập lại rồi nhập lại tài khoản."),
-    (_REGION, "Một tài khoản Muse không được tạo video ở khu vực hiện tại (giới hạn lâu dài của tài khoản đó). "
+    (REGION_RE, "Một tài khoản Muse không được tạo video ở khu vực hiện tại (giới hạn lâu dài của tài khoản đó). "
                "Vào Tài khoản tắt tài khoản đó; Studio tự chuyển sang tài khoản khác."),
-    (re.compile(r"额度|quota|hết lượt|giới hạn video|daily limit|reached (?:your|the|a) (?:daily |video )?limit", re.I),
+    (re.compile(r"额度(?!查询失败|读取失败)|quota|hết lượt|giới hạn video|daily limit|reached (?:your|the|a) (?:daily |video )?limit", re.I),
      "Tài khoản đã hết lượt Muse. Studio sẽ tự chạy tiếp khi có lượt mới."),
     (re.compile(r"模型未生成媒体|仅返回文本"), "Muse từ chối nội dung này. Viết lại mô tả nhẹ nhàng hơn."),
+    (re.compile(r"找不到上传控件"), "Muse không mở được nút tải ảnh lên ở tài khoản này (trang Muse chưa tải xong). "
+                                "Studio thử lại; nếu lặp lại, bấm Kiểm tra tài khoản đó."),
     (re.compile(r"排队时限|等待空闲账号|繁忙"), "Tất cả tài khoản đang bận. Thử lại sau."),
     (re.compile(r"超时"), "Quá thời gian chờ Muse."),
     (re.compile(r"HTTP 0:|không kết nối được"), "Server Muse chưa chạy. Mở start.bat."),

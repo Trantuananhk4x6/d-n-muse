@@ -188,14 +188,17 @@ def lock_line(name: str, tokens: str, look: str = "", mode: str = "") -> str:
 
 def find_cast(text: str, chars: list[dict]) -> list[dict]:
     """Library characters named in a prompt ("Lan", "@Lan"), in order of first mention.
-    Whole words only and case-insensitive; a longer name wins over one it contains."""
+    Whole words, written as a name (same capitals): Vietnamese names are ordinary words too
+    ("ngữ điệu linh hoạt", "thông minh", "lan toả"), so only "@linh" matches in any case.
+    A longer name wins over one it contains."""
     hits: list[tuple[int, dict]] = []
     taken: list[tuple[int, int]] = []
     for char in sorted(chars, key=lambda c: -len(c.get("name") or "")):
         name = (char.get("name") or "").strip()
         if len(name) < 2:
             continue
-        for m in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE):
+        pattern = rf"(?<!\w)(?:{re.escape(name)}|@(?i:{re.escape(name)}))(?!\w)"
+        for m in re.finditer(pattern, text):
             if not any(a < m.end() and m.start() < b for a, b in taken):
                 hits.append((m.start(), char))
                 taken.append((m.start(), m.end()))

@@ -32,6 +32,23 @@ from .errors import FactoryError
 
 SIZES = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (1080, 1080)}
 SIZES_1080 = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
+# light sharpening after the lanczos 1080p upscale. Measured (spikes/encode_audit.py, fine-detail
+# energy vs the source): 5:5:0.6 = 1.21x, 5:5:0.9 + 3:3:0.35 = 1.42x (boosts Muse's grain and block
+# noise: the "noisy" look), this = 1.07x at 0.6 dB PSNR cost; CAS / temporal denoise smoothed skin
+SHARPEN = "unsharp=3:3:0.3:3:3:0.0"
+# the film "look" a colourist would give the whole episode in one grade, plus a soft vignette and
+# gradfun (debands skies and walls without adding noise). No synthetic grain: noise=alls=3 was the
+# largest noise source in finished films (fine-detail energy 1.40-1.72x the source, spikes/encode_audit.py)
+# and platforms re-encode grain into blocks; the user rejected the noisy look (2026-12-02)
+_GRAIN = "vignette=angle=PI/5:mode=backward,gradfun=0.6"
+LOOKS = {
+    "dien-anh": "curves=all='0/0.03 0.3/0.27 0.7/0.73 1/0.96',colortemperature=temperature=5600:mix=0.25,"
+                "eq=saturation=1.04:contrast=1.03," + _GRAIN,
+    "lanh": "curves=all='0/0.02 0.25/0.21 0.5/0.5 0.75/0.79 1/0.97',colorbalance=rs=-0.03:gs=-0.01:bs=0.04:"
+            "rh=0.04:gh=0.01:bh=-0.03,eq=saturation=0.94," + _GRAIN,
+    "tu-nhien": _GRAIN,
+    "off": "",
+}
 TRANSITIONS = {"auto": "auto", "cut": None, "fade": "fade", "black": "fadeblack", "slide": "smoothleft"}
 MAX_TRIM = 1.2          # never trim more than this from either end of a clip
 EASE_RATIO = 0.35       # frames moving slower than this share of the clip's typical motion = ease-in/out
@@ -50,6 +67,20 @@ MIN_KEEP = 3.0          # every shot stays on screen at least this long after tr
 MAX_TRIM_SHARE = 0.2    # ...and trims never remove more than this share of it
 CTA_HOLD = 2.0          # ads: hold the last frame this long so the call to action can be read
 CHUNK = 24              # xfade this many clips per ffmpeg run, then xfade the chunks
+# Encoding chain (measured: spikes/encode_audit.py, docs/decisions.md 2026-12-01). A Muse clip used to
+# be x264-encoded at crf 18 3-4 times (normalize, xfade, xfade of chunks, finish), each pass costing
+# 1-1.7 dB. Now only DELIVERY_X264 is really lossy.
+# cached normalized parts (.norm): crf 4 = 54 dB vs the source at ~20 Mbps (~25 MB per 10 s clip at
+# 720p); lossless would be ~46 Mbps for 0.5 dB more in the final, crf 8 loses 1.5 dB
+NORM_X264 = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "4")
+# transient joins (xfade levels, the episode raw that finish_video reads): lossless, never played
+MASTER_X264 = ("-c:v", "libx264", "-preset", "veryfast", "-qp", "0")
+# the one lossy encode: plain 8-bit 4:2:0 H.264 High (plays everywhere, social uploads accept it);
+# preset slow + tune film keep grain/skin texture instead of smearing it into blocks. The VBV cap never
+# touched clean Muse footage (peak 14 Mbps) but holds LOOKS grain at ~17 Mbps instead of ~42
+DELIVERY_X264 = ("-c:v", "libx264", "-preset", "slow", "-tune", "film", "-crf", "16",
+                 "-maxrate", "20M", "-bufsize", "40M", "-profile:v", "high", "-pix_fmt", "yuv420p")
+NORM_TAG = "m1"         # in .norm cache names: parts cached with older encode settings are not reused
 FONT_CANDIDATES = ("C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf",
                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 
@@ -245,7 +276,7 @@ def color_offsets(stats: list[ClipStats], groups: list[str]) -> list[tuple[float
 def normalize_clip(clip: Path, dest: Path, width: int, height: int, fps: int = 24,
                    trim: bool = True, bounds: tuple[float, float] | None = None,
                    color: tuple[float, float, float] | None = None) -> Path:
-    """Re-encode one clip to the house format (H.264 CRF 18, constant fps, AAC 48 kHz stereo),
+    """Re-encode one clip to the house format (near-lossless NORM_X264, constant fps, AAC 48 kHz stereo),
     trimming `bounds` (or frozen frames) at both ends and shifting its colour by `color`.
     Cached: skipped when dest is newer than the source."""
     if dest.is_file() and dest.stat().st_mtime >= clip.stat().st_mtime:
@@ -272,7 +303,7 @@ def normalize_clip(clip: Path, dest: Path, width: int, height: int, fps: int = 2
     else:  # silent clip: add a silent track so every piece has the same streams
         args += ["-f", "lavfi", "-t", f"{length:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
                  "-map", "0:v:0", "-map", "1:a:0"]
-    args += ["-vf", video, "-af", audio, "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+    args += ["-vf", video, "-af", audio, *NORM_X264,
              "-r", str(fps), "-video_track_timescale", "90000", "-c:a", "aac", "-b:a", "192k",
              "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(tmp)]
     try:
@@ -284,9 +315,9 @@ def normalize_clip(clip: Path, dest: Path, width: int, height: int, fps: int = 2
     return dest
 
 
-def concat_files(files: list[Path], dest: Path, loudnorm: bool) -> Path:
+def concat_files(files: list[Path], dest: Path, loudnorm: bool, video: tuple[str, ...] | None = None) -> Path:
     """Join files that share one format with the concat demuxer: picture is copied, not
-    re-encoded, so hours of film join quickly."""
+    re-encoded, so hours of film join quickly (`video` = encoder args to re-encode instead)."""
     if not files:
         raise FactoryError("Không có clip nào để nối")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -301,8 +332,8 @@ def concat_files(files: list[Path], dest: Path, loudnorm: bool) -> Path:
         audio = ["-c:a", "copy"]
     try:
         _ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing), "-map", "0:v", "-map", "0:a",
-                 "-c:v", "copy", *audio, "-movflags", "+faststart", str(tmp)],
-                max(600, 20 * len(files)), "nối clip")
+                 *(video or ("-c:v", "copy")), *audio, "-movflags", "+faststart", str(tmp)],
+                max(600, (120 if video else 20) * len(files)), "nối clip")
     except FactoryError:
         tmp.unlink(missing_ok=True)
         raise
@@ -312,9 +343,10 @@ def concat_files(files: list[Path], dest: Path, loudnorm: bool) -> Path:
     return dest
 
 
-def _xfade(parts: list[Path], lengths: list[float], dest: Path, joins: list[tuple[str, float]]) -> Path:
+def _xfade(parts: list[Path], lengths: list[float], dest: Path, joins: list[tuple[str, float]],
+           video: tuple[str, ...] = MASTER_X264) -> Path:
     """Blend picture and sound between consecutive parts in one ffmpeg run; joins[i] is the
-    (xfade kind, seconds) between parts i and i+1."""
+    (xfade kind, seconds) between parts i and i+1. `video` = encoder args (intermediate by default)."""
     if len(parts) == 1:  # a lone clip left over at the end of a chunk
         shutil.copyfile(parts[0], dest)
         return dest
@@ -331,7 +363,7 @@ def _xfade(parts: list[Path], lengths: list[float], dest: Path, joins: list[tupl
     tmp = dest.with_name(dest.stem + ".tmp" + dest.suffix)
     try:
         _ffmpeg([*args, "-filter_complex", ";".join(graph), "-map", v, "-map", a,
-                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-video_track_timescale", "90000",
+                 *video, "-video_track_timescale", "90000",
                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(tmp)],
                 60 * len(parts) + 300, "chuyển cảnh")
     except FactoryError:
@@ -343,9 +375,12 @@ def _xfade(parts: list[Path], lengths: list[float], dest: Path, joins: list[tupl
 
 def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade", fade: float = 0.3,
              trim: bool = True, loudnorm: bool = True, joins: list[str] | None = None,
-             groups: list[str] | None = None) -> tuple[Path, list[tuple[float, float]]]:
+             groups: list[str] | None = None, master: bool = True) -> tuple[Path, list[tuple[float, float]]]:
     """Clean every clip, join with smooth transitions. Returns the video and each clip's
     (start, end) on the output timeline (used for subtitles).
+
+    master: the result is an intermediate for finish_video (lossless, large); False = a
+    deliverable, encoded once with DELIVERY_X264 (join_clips).
 
     joins: per gap "seamless" | "cut" | "scene" (used by transition "auto");
     groups: per clip location key; clips of one location get matched colour."""
@@ -380,7 +415,7 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
         else:
             bounds = None
         sig = hashlib.sha1(repr((bounds, colors[i])).encode()).hexdigest()[:6]
-        parts.append(normalize_clip(c, cache / f"{c.parent.parent.name}-{c.stem}-{fps}{'t' if trim else ''}-{sig}.mp4",
+        parts.append(normalize_clip(c, cache / f"{c.parent.parent.name}-{c.stem}-{fps}{'t' if trim else ''}-{sig}-{NORM_TAG}.mp4",
                                     width, height, fps, trim, bounds=bounds, color=colors[i]))
     lengths = [probe(p).seconds for p in parts]
     kind = TRANSITIONS.get(transition)
@@ -392,7 +427,7 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
         specs.append((how, max(frame, round(min(want, lengths[i - 1] / 4, lengths[i] / 4), 3))))
     dest.parent.mkdir(parents=True, exist_ok=True)
     if kind is None or len(parts) == 1:
-        concat_files(parts, dest, loudnorm)
+        concat_files(parts, dest, loudnorm, video=None if master else DELIVERY_X264)
         timeline, t = [], 0.0
         for length in lengths:
             timeline.append((t, t + length))
@@ -414,7 +449,7 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
                 bridges.append(level_specs[n + CHUNK - 1])  # the join between this chunk and the next
         level_parts, level_lengths, level_specs = merged, merged_len, bridges
     joined = work / f"{dest.stem}-joined.mp4"
-    _xfade(level_parts, level_lengths, joined, level_specs)
+    _xfade(level_parts, level_lengths, joined, level_specs, MASTER_X264 if master else DELIVERY_X264)
     if loudnorm:
         _ffmpeg(["-i", str(joined), "-c:v", "copy", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(dest)],
@@ -433,9 +468,9 @@ def assemble(clips: list[Path], dest: Path, aspect: str, transition: str = "fade
 def join_clips(clips: list[Path], dest: Path, aspect: str, loudnorm: bool = True,
                transition: str = "fade", joins: list[str] | None = None) -> Path:
     """joins (per gap "seamless" | "cut" | "scene") switches to the smart edit: chained parts
-    are cut at their hand-over frame instead of dissolved."""
+    are cut at their hand-over frame instead of dissolved. The result is a deliverable."""
     return assemble(clips, dest, aspect, transition="auto" if joins else transition, loudnorm=loudnorm,
-                    joins=joins)[0]
+                    joins=joins, master=False)[0]
 
 
 # ---- finishing: subtitles, music, title card, 1080p ---------------------------------
@@ -457,7 +492,7 @@ def _font() -> str | None:
 
 def finish_video(src: Path, dest: Path, *, aspect: str, srt: Path | None = None, burn: bool = False,
                  music: Path | None = None, music_db: float = -20, title: str = "",
-                 upscale: bool = False, cta: str = "") -> Path:
+                 upscale: bool = False, cta: str = "", look: str = "off") -> Path:
     """One pass of 'post-production' on a joined episode."""
     info = probe(src)
     work = dest.parent
@@ -469,7 +504,9 @@ def finish_video(src: Path, dest: Path, *, aspect: str, srt: Path | None = None,
         info = VideoInfo(info.seconds + hold, info.width, info.height, info.has_audio, info.fps)
     if upscale:
         w, h = SIZES_1080.get(aspect, SIZES_1080["9:16"])
-        vf.append(f"scale={w}:{h}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0")
+        vf.append(f"scale={w}:{h}:flags=lanczos,{SHARPEN}")
+    if LOOKS.get(look):
+        vf.append(LOOKS[look])
     font = _font()
     if title and font:
         (work / "title.txt").write_text(title, encoding="utf-8")
@@ -505,7 +542,7 @@ def finish_video(src: Path, dest: Path, *, aspect: str, srt: Path | None = None,
         maps = ["-vf", ",".join(vf), "-af", f"{pad}loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=out:st={end:.3f}:d=0.6"]
     tmp = dest.with_name(dest.stem + ".tmp" + dest.suffix)
     try:
-        _ffmpeg([*args, *maps, "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+        _ffmpeg([*args, *maps, *DELIVERY_X264,
                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(tmp.resolve())],
                 max(900, info.seconds * 4), "hoàn thiện video", cwd=work)
     except FactoryError:
