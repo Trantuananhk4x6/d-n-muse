@@ -405,10 +405,17 @@ def sing(lib: MusicLibrary, tid: str, *, offset: float | None = None, strength: 
         raw = vocal.prepare(folder / state["take"], folder / "giong.wav", seconds, float(state.get("offset") or 0))
         if not vocal.has_voice(raw):
             raise FactoryError("File gần như không có tiếng, hãy thu lại gần micro hơn")
-        say("Đang chỉnh cao độ theo giai điệu")
         score = track.get("score") or {}
         pcs = vocal.scale_pcs(int(score.get("key") or 0), lyrics.scale_of(score)) if score else list(range(12))
         notes = [n for line in track.get("lines") or [] for n in line["notes"]]
+        if notes and not state.get("aligned"):       # once per take: a manual nudge later is kept
+            say("Đang căn giọng khớp từng chữ với giai điệu")
+            shift = vocal.auto_offset(audio.decode(raw, vocal.RATE, "", seconds + 1), notes)
+            state.update(aligned=True, auto_shift=shift)
+            if shift:
+                state["offset"] = round(float(state.get("offset") or 0) + shift, 3)
+                raw = vocal.prepare(folder / state["take"], raw, seconds, state["offset"])
+        say("Đang chỉnh cao độ theo giai điệu")
         vocal.tune(raw, folder / DRY, seconds, vocal.STRENGTHS[state.get("strength") or "vua"],
                    notes=notes or None, pcs=pcs)
         say("Đang trộn giọng với nhạc và master")

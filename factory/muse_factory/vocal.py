@@ -11,6 +11,8 @@ cleaned, tuned and mixed over the instrumental:
   windows of the voice snap to the key.
 - `render_tuned` applies a plan: the voice is cut into segments, each shifted with rubberband
   (formants kept, so the voice stays the singer's) and stitched back with 12 ms crossfades.
+- `auto_offset`: the browser's latency figure is only an estimate; the take is shifted so the
+  syllable onsets (rises of the voice's energy) line up best with the written notes.
 - `mix_song`: vocal chain (high-pass, de-ess, compression, presence, plate reverb), the
   instrumental ducks a little under the voice, -14 LUFS (two-pass linear loudnorm).
 """
@@ -234,6 +236,51 @@ def render_tuned(src: Path, dest: Path, plan: list[tuple[float, float, float]], 
     return dest
 
 
+# ---- alignment -------------------------------------------------------------------------------
+ALIGN_HOP = 0.01          # 10 ms energy frames
+ALIGN_SEARCH = 0.35       # look this far either way (s)
+ALIGN_GAIN = 1.2          # a shift must beat "no shift" by this much to be trusted
+ALIGN_LAG = 0.0           # measured: the energy rise lands in the frame where the syllable starts
+
+
+def onset_curve(samples, rate: int = RATE) -> list[float]:
+    """Rises of the log energy every 10 ms: where syllables start."""
+    hop = max(1, int(rate * ALIGN_HOP))
+    out, prev = [], None
+    for a in range(0, len(samples) - hop, hop):
+        frame = samples[a:a + hop]
+        level = math.log10(1.0 + sum(map(operator.mul, frame, frame)) / hop)
+        out.append(max(0.0, level - prev) if prev is not None else 0.0)
+        prev = level
+    # keep only the clear peaks (a syllable start), so a slow swell does not smear the match
+    width = 6
+    return [v if v >= 0.3 and v == max(out[max(0, k - width):k + width + 1]) else 0.0 for k, v in enumerate(out)]
+
+
+def auto_offset(samples, notes: list[dict], rate: int = RATE) -> float:
+    """Seconds the voice runs late against the melody (negative = early), 0 when unsure."""
+    curve = onset_curve(samples, rate)
+    if not curve or not notes:
+        return 0.0
+    frame = max(1, int(rate * ALIGN_HOP)) / rate          # the real frame length (110 samples = 9.98 ms)
+    starts = [int(round((n["t"] + ALIGN_LAG) / frame)) for n in notes]
+    reach = int(ALIGN_SEARCH / frame)
+
+    def score(d: int) -> float:
+        total = 0.0
+        for f in starts:
+            k = f + d
+            if 1 <= k < len(curve) - 1:
+                total += max(curve[k - 1], curve[k], curve[k + 1])
+        return total
+
+    base = score(0)
+    best = max(range(-reach, reach + 1), key=lambda d: (score(d), -abs(d)))
+    if score(best) <= max(base * ALIGN_GAIN, 1e-9):
+        return 0.0
+    return round(best * frame, 3)
+
+
 # ---- intake ------------------------------------------------------------------------------------
 def prepare(raw: Path, dest: Path, seconds: float, offset: float = 0.0, *, denoise: bool = True) -> Path:
     """Any recording -> mono 44.1 kHz WAV aligned to the song: `offset` s of the take come
@@ -306,7 +353,8 @@ def mix_song(instrumental: Path, voice: Path, dest: Path, seconds: float, *, voi
 def clip_voice(clip: Path, dest: Path, start: float, seconds: float) -> Path:
     """The singing in a rendered clip: band-limited, denoised, mono 44.1 kHz."""
     _ffmpeg(["-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", str(clip), "-vn", "-ac", "1", "-ar", "44100",
-             "-af", f"highpass=f=110,lowpass=f=9000,afftdn=nr=12:nf=-40,apad,atrim=end={seconds:.4f}",
+             "-af", f"highpass=f=110,lowpass=f=9000,afftdn=nr=12:nf=-40,loudnorm=I=-18:TP=-2:LRA=9,"
+                    f"aresample=44100,afade=t=out:st={max(0.0, seconds - 0.08):.3f}:d=0.08,apad,atrim=end={seconds:.4f}",
              "-c:a", "pcm_s16le", str(dest)], 120, "lấy giọng hát từ cảnh")
     return dest
 

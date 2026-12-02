@@ -109,6 +109,10 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   pieces all) -> `Studio._beat_faces` chore `keyframes-<batch>` (Muse lane) -> `draw_keyframe` (face photos,
   redrawn < `KEY_MATCH` via `likeness.refs_score`) -> output/<batch>/khung/NNN.webp = [图1] + `FRAME_LINE`, faces
   offset 1; then `_mv_jobs` / `_voice_jobs` queue the clips. A failed still = shot renders from photos as before
+  Anchor still (`pick_anchor`: most people) is drawn first; every other still gets it as a ref + `anchor_line`
+  (same hair/outfit, not its background). Booth takes: `vocal.auto_offset` (10 ms energy-onset peaks vs note starts,
+  real frame = 110 samples) shifts the take once (`aligned`, `auto_shift`); a later manual nudge is kept.
+  AI-singer pieces are loudnormed to -18 LUFS with soft ends (`clip_voice`)
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

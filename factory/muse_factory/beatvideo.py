@@ -284,12 +284,32 @@ def voice_anchors(count: int, chain: bool) -> list[int]:
     return [n for n in range(1, count + 1) if (n - 1) % (MAX_CHAIN + 1) == 0]
 
 
+def anchor_line(names: list[str], token: str) -> str:
+    who = ", ".join(names)
+    return (f"NGOẠI HÌNH CỐ ĐỊNH CẢ VIDEO: {who} giữ y nguyên kiểu tóc, màu tóc, trang phục, phụ kiện và trang điểm "
+            f"như trong {token} (trừ khi cảnh ghi rõ đổi trang phục); chỉ lấy người trong {token}, không lấy bối "
+            f"cảnh, ánh sáng hay tư thế của {token}.")
+
+
+def pick_anchor(jobs: dict[int, tuple[str, list]]) -> int | None:
+    """The shot whose still sets the look for all the others: the one showing the most people
+    (earliest on a tie), so every character's hair and outfit appear in it."""
+    return max(sorted(jobs), key=lambda i: len(jobs[i][1]), default=None) if jobs else None
+
+
 def draw_keyframe(client: MuseClient, body: str, people: list, mode: str, aspect: str, dest: Path, *,
-                  score: Callable[[Path], float | None] | None = None,
+                  score: Callable[[Path], float | None] | None = None, anchor: tuple[Path, list[str]] | None = None,
                   poll: Callable[[float], object] = time.sleep, timeout: float = 600) -> tuple[Path, float | None]:
     """A first frame drawn by Muse from the face photos; with `score` (face likeness, None =
-    cannot judge) a drifted still is redrawn up to KEY_TRIES times and the best one kept."""
+    cannot judge) a drifted still is redrawn up to KEY_TRIES times and the best one kept.
+    `anchor` = (the project's first still, who is in it): its hair and outfit are copied, so a
+    character looks the same in every shot, not only the same face."""
     faces, locks = lock_block(people, 0, mode)
+    names = [x[0] for x in people]
+    shared = [n for n in (anchor[1] if anchor else []) if n in names]
+    if anchor and shared:
+        faces = [*faces, str(anchor[0])]
+        locks = [*locks, anchor_line(shared, f"[图{len(faces)}]")]
     prompt = KEYFRAME_PROMPT.format(aspect=aspect, body="\n".join([body.strip(), *locks]))
     dest.parent.mkdir(parents=True, exist_ok=True)
     refs = [reference_for_api(r, dest.parent) for r in faces]

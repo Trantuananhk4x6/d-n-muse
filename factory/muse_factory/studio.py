@@ -2226,27 +2226,35 @@ class Studio:
         self._set_beat(batch, step=f"Khoá mặt: đang vẽ khung mở đầu 0/{len(jobs)}", keyframes={})
         count = [0]
 
+        anchor: list[tuple[Path, list[str]]] = []
+
         def one(item: tuple[int, tuple[str, list]]) -> None:
             i, (body, people) = item
             refs = {x[0]: [Path(r) for r in x[2]] for x in people if x[2] and (x[3] if len(x) > 3 else kinds.HUMAN) == kinds.HUMAN}
             try:
-                _path, score = beatvideo.draw_keyframe(
+                path, score = beatvideo.draw_keyframe(
                     self.slow, body, people, mode, aspect, folder / "khung" / f"{i:03d}.webp",
-                    score=lambda img: likeness.refs_score(self.faceqc, refs, img))
+                    score=lambda img: likeness.refs_score(self.faceqc, refs, img),
+                    anchor=anchor[0] if anchor else None)
                 with self.lock:
                     fresh = beatvideo.read_project(folder)
                     fresh.setdefault("keyframes", {})[str(i)] = {"file": f"{i:03d}.webp", "score": score}
                     beatvideo.save_project(folder, fresh)
+                if i == first and not anchor:
+                    anchor.append((path, [x[0] for x in people]))
             except (ApiError, FactoryError, OSError, ValueError):
                 pass
             with self.lock:
                 count[0] += 1
             self._set_beat(batch, step=f"Khoá mặt: đang vẽ khung mở đầu {count[0]}/{len(jobs)}")
 
+        first = beatvideo.pick_anchor(jobs)
+
         def run() -> None:
             try:
+                one((first, jobs[first]))            # the look every other still copies
                 with ThreadPoolExecutor(self.BEAT_FACE_WORKERS) as pool:
-                    list(pool.map(one, sorted(jobs.items())))
+                    list(pool.map(one, sorted((i, j) for i, j in jobs.items() if i != first)))
             except Exception as exc:
                 self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
                 raise

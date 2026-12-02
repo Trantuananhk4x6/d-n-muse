@@ -162,6 +162,8 @@ class VocalTest(unittest.TestCase):
             self.assertEqual(saved["vocal"]["status"], "working")
             sung = music.sing(lib, track["id"])
             self.assertEqual(sung["vocal"]["status"], "ready", sung["vocal"])
+            self.assertTrue(sung["vocal"]["aligned"])
+            self.assertLess(abs(sung["vocal"]["auto_shift"]), 0.03)              # the take was already on time
             mix = music.sung_file(lib, sung)
             self.assertAlmostEqual(audio.seconds_of(mix), done["seconds"], delta=0.3)
             self.assertIsNotNone(music.dry_file(lib, sung))
@@ -260,6 +262,38 @@ class FaceLockTest(unittest.TestCase):
             _path, score = beatvideo.draw_keyframe(client, "x", [], "", "9:16", Path(tmp) / "k.webp", score=lambda img: None,
                                                    poll=lambda s: None)
             self.assertEqual((score, client.create_image.call_count), (None, 1))  # checker down: one drawing
+
+    def test_every_still_copies_the_anchor_look(self) -> None:
+        from test_characters import fake_muse_images
+        jobs = {1: ("a", [("Lan",)]), 2: ("b", [("Lan",), ("Minh",)]), 3: ("c", [("Minh",), ("Lan",)])}
+        self.assertEqual(beatvideo.pick_anchor(jobs), 2)                       # most people, earliest
+        self.assertIsNone(beatvideo.pick_anchor({}))
+        client = fake_muse_images()
+        with tempfile.TemporaryDirectory() as tmp:
+            face, look = Path(tmp) / "mat.jpg", Path(tmp) / "khung.webp"
+            face.write_bytes(b"jpeg")
+            look.write_bytes(b"webp")
+            beatvideo.draw_keyframe(client, "Lan cười", [("Lan", "", (str(face),), "nguoi")], "", "9:16",
+                                    Path(tmp) / "k.webp", anchor=(look, ["Lan", "Minh"]), poll=lambda s: None)
+            prompt, refs, _aspect = client.create_image.call_args.args
+            self.assertEqual(len(refs), 2)                                        # face, then the anchor still
+            self.assertIn("NGOẠI HÌNH CỐ ĐỊNH CẢ VIDEO: Lan giữ y nguyên", prompt)
+            self.assertIn("như trong [图2]", prompt)
+            beatvideo.draw_keyframe(client, "x", [("Hoa", "", (str(face),), "nguoi")], "", "9:16", Path(tmp) / "h.webp",
+                                    anchor=(look, ["Lan"]), poll=lambda s: None)
+            self.assertNotIn("NGOẠI HÌNH CỐ ĐỊNH", client.create_image.call_args.args[0])   # not in the anchor
+
+
+class AlignTest(unittest.TestCase):
+    def test_a_late_or_early_take_is_found_against_the_melody(self) -> None:
+        notes = [n for ln in lyrics.melody(SCORE, lyrics.from_text(LYRICS, SCORE)) for n in ln["notes"]]
+        seconds = notes[-1]["t"] + 1.5
+        with tempfile.TemporaryDirectory() as tmp:
+            for late in (0.0, 0.15, -0.1):
+                src = sung_wav(Path(tmp) / "a.wav", [{**n, "t": n["t"] + late} for n in notes], 0, seconds)
+                found = vocal.auto_offset(audio.decode(src, vocal.RATE, "", seconds + 1), notes)
+                self.assertAlmostEqual(found, late, delta=0.025)
+        self.assertEqual(vocal.auto_offset(array.array("h", [0] * 20000), notes), 0.0)   # silence: unsure
 
 
 if __name__ == "__main__":
