@@ -4,6 +4,11 @@ each with its beat grid, bars and sections so videos can be cut on the beat.
 AI songs: the writer (Claude when it has a key, else Muse chat) turns a brief into a score
 (style, tempo, key, sections with energy and chords); synth.py plays and masters it. The
 beat grid of a composed song is exact. Uploaded songs are analysed (audio.analyse).
+
+Songs with a singer ("sing"): lyrics per section (writer or the user's own text, lyrics.py), a
+tone-aware vocal melody, the instrumental without its lead hook (nhac.m4a) and a guide with the
+melody on top (giai-dieu.m4a). A take recorded in the booth or uploaded (giong-thu.*) is aligned,
+tuned to the melody and mixed (vocal.py) into bai-hat.m4a; track["vocal"] tracks that work.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import audio, synth
+from . import audio, lyrics, synth, vocal
 from .client import ApiError, MuseClient
 from .errors import FactoryError, vi_reason
 from .jsonfile import read_json, write_json
@@ -272,19 +277,39 @@ def score_grid(score: dict) -> dict:
             "levels": levels, "sections": sections}
 
 
+GUIDE = "giai-dieu.m4a"
+SUNG = "bai-hat.m4a"
+TAKE = "giong-thu"
+DRY = "giong-chinh.wav"
+MAX_TAKE = 300 * 1024 * 1024
+
+
 def compose(lib: MusicLibrary, client: MuseClient, tid: str) -> dict:
-    """Write the score, play it, master it (background chore)."""
+    """Write the score (and lyrics), play it, master it (background chore)."""
     track = lib.track(tid)
     try:
         lib.update(tid, step="AI đang soạn khung bài")
         score, warning = plan_score(client, track.get("brief") or "", track.get("style") or "",
                                     float(track.get("want_seconds") or 60), int(track.get("seed") or 1))
+        extra: dict = {}
+        if track.get("sing"):
+            score = lyrics.ensure_verse({**score, "vocal": True})
+            if (track.get("lyrics_text") or "").strip():
+                sections, note = lyrics.from_text(track["lyrics_text"], score), ""
+            else:
+                lib.update(tid, step="AI đang viết lời bài hát", score=score)
+                sections, note = lyrics.write(client, score, track.get("brief") or "")
+            warning = " ".join(x for x in (warning, note) if x)
+            extra = {"lyrics": sections, "lines": lyrics.melody(score, sections, track.get("voice") or "nu")}
         lib.update(tid, step="Đang chơi nhạc cụ", score=score, warning=warning,
-                   name=track.get("name") or score["title"] or "Nhạc nền")
+                   name=track.get("name") or score["title"] or "Nhạc nền", **extra)
         folder = lib.dir(tid) / "stems"
         stems, seconds = synth.render_stems(score, folder)
         lib.update(tid, step="Đang trộn và master")
         synth.master(stems, lib.dir(tid) / "nhac.m4a", seconds, score["style"])
+        if extra:
+            lib.update(tid, step="Đang làm giai điệu mẫu cho ca sĩ")
+            _guide(lib, tid, stems, extra["lines"], seconds, score["style"])
         shutil.rmtree(folder, ignore_errors=True)
         return lib.update(tid, status="ready", step="", error=None, file="nhac.m4a", **score_grid(score))
     except Exception as exc:  # shown on the track with a retry button
@@ -292,8 +317,146 @@ def compose(lib: MusicLibrary, client: MuseClient, tid: str) -> dict:
         raise
 
 
-def new_song(lib: MusicLibrary, brief: str, style: str, seconds: object, name: str = "") -> dict:
+def _guide(lib: MusicLibrary, tid: str, stems: dict, lines: list[dict], seconds: float, style: str) -> None:
+    folder = lib.dir(tid) / "stems"
+    with_melody = {**stems, "melody": synth.melody_stem(lines, seconds, folder)}
+    synth.master(with_melody, lib.dir(tid) / GUIDE, seconds, style)
+    lib.update(tid, guide=GUIDE)
+
+
+def set_lyrics(lib: MusicLibrary, tid: str, text: str, voice: str = "") -> dict:
+    """New lyrics for a composed song: melody, instrumental (no lead hook) and guide again; a
+    recorded voice is re-tuned to the new melody (background chore)."""
+    track = lib.track(tid)
+    score = lyrics.ensure_verse({**(track.get("score") or {}), "vocal": True})
+    voice = voice if voice in lyrics.VOICES else track.get("voice") or "nu"
+    sections = lyrics.from_text(text, score)
+    lines = lyrics.melody(score, sections, voice)
+    lib.update(tid, status="working", step="Đang làm lại giai điệu theo lời mới", sing=True, voice=voice,
+               score=score, lyrics=sections, lines=lines, lyrics_text=text[:6000])
+    folder = lib.dir(tid) / "stems"
+    try:
+        stems, seconds = synth.render_stems(score, folder)
+        synth.master(stems, lib.dir(tid) / "nhac.m4a", seconds, score["style"])
+        _guide(lib, tid, stems, lines, seconds, score["style"])
+    except Exception as exc:
+        lib.update(tid, status="failed", step="", error=vi_reason(str(exc))[:300])
+        raise
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    track = lib.update(tid, status="ready", step="", error=None, **score_grid(score))
+    if (track.get("vocal") or {}).get("take"):
+        return sing(lib, tid)
+    return track
+
+
+def check_lyrics(track: dict, text: str) -> None:
+    """Raise before the chore starts: only composed songs get lyrics, and text is needed."""
+    if not (track.get("score") or {}).get("sections"):
+        raise FactoryError("Chỉ bài do AI soạn mới thêm lời được")
+    lyrics.from_text(text, track["score"])
+
+
+def save_take(lib: MusicLibrary, tid: str, filename: str, stream, size: int, offset: float, strength: str) -> dict:
+    """A recorded / uploaded voice for this song (streamed to disk); `sing` processes it."""
+    track = lib.track(tid)
+    if track.get("status") != "ready":
+        raise FactoryError("Bài nhạc chưa sẵn sàng")
+    ext = Path(filename).suffix.lower()
+    if ext not in audio.AUDIO_EXTS:
+        raise FactoryError("Giọng hát phải là MP3, WAV, M4A, AAC, OGG, WEBM (hoặc video có tiếng)")
+    if not 0 < size <= MAX_TAKE:
+        raise FactoryError("File giọng hát tối đa 300 MB")
+    for old in lib.dir(tid).glob(TAKE + ".*"):
+        old.unlink(missing_ok=True)
+    dest = lib.dir(tid) / f"{TAKE}{ext}"
+    left = size
+    with dest.open("wb") as fh:
+        while left > 0 and (chunk := stream.read(min(1 << 20, left))):
+            fh.write(chunk)
+            left -= len(chunk)
+    if left:
+        dest.unlink(missing_ok=True)
+        raise FactoryError("Tải giọng hát lên bị ngắt giữa chừng")
+    state = {"take": dest.name, "offset": round(max(-2.0, min(5.0, offset)), 3),
+             "strength": strength if strength in vocal.STRENGTHS else "vua", "status": "working",
+             "step": "Đang chờ", "error": None}
+    return lib.update(tid, vocal=state)
+
+
+def sing(lib: MusicLibrary, tid: str, *, offset: float | None = None, strength: str | None = None) -> dict:
+    """Align, tune and mix the saved take (background chore)."""
+    track = lib.track(tid)
+    state = dict(track.get("vocal") or {})
+    if not state.get("take"):
+        raise FactoryError("Chưa có giọng hát cho bài này")
+    if offset is not None:
+        state["offset"] = round(max(-2.0, min(5.0, offset)), 3)
+    if strength in vocal.STRENGTHS:
+        state["strength"] = strength
+    folder = lib.dir(tid)
+
+    def say(step: str) -> None:
+        state.update(status="working", step=step, error=None)
+        lib.update(tid, vocal=dict(state))
+    try:
+        seconds = float(track.get("seconds") or audio.seconds_of(lib.file(track)))
+        say("Đang căn giọng hát vào nhạc")
+        raw = vocal.prepare(folder / state["take"], folder / "giong.wav", seconds, float(state.get("offset") or 0))
+        if not vocal.has_voice(raw):
+            raise FactoryError("File gần như không có tiếng, hãy thu lại gần micro hơn")
+        score = track.get("score") or {}
+        pcs = vocal.scale_pcs(int(score.get("key") or 0), lyrics.scale_of(score)) if score else list(range(12))
+        notes = [n for line in track.get("lines") or [] for n in line["notes"]]
+        if notes and not state.get("aligned"):       # once per take: a manual nudge later is kept
+            say("Đang căn giọng khớp từng chữ với giai điệu")
+            shift = vocal.auto_offset(audio.decode(raw, vocal.RATE, "", seconds + 1), notes)
+            state.update(aligned=True, auto_shift=shift)
+            if shift:
+                state["offset"] = round(float(state.get("offset") or 0) + shift, 3)
+                raw = vocal.prepare(folder / state["take"], raw, seconds, state["offset"])
+        say("Đang chỉnh cao độ theo giai điệu")
+        vocal.tune(raw, folder / DRY, seconds, vocal.STRENGTHS[state.get("strength") or "vua"],
+                   notes=notes or None, pcs=pcs)
+        say("Đang trộn giọng với nhạc và master")
+        vocal.mix_song(lib.file(track), folder / DRY, folder / SUNG, seconds)
+        state.update(status="ready", step="", error=None, file=SUNG, dry=DRY, made=time.time())
+        return lib.update(tid, vocal=state)
+    except Exception as exc:
+        state.update(status="failed", step="", error=vi_reason(str(exc))[:300])
+        lib.update(tid, vocal=state)
+        raise
+
+
+def drop_vocal(lib: MusicLibrary, tid: str) -> dict:
+    folder = lib.dir(tid)
+    for name in (SUNG, DRY, "giong.wav"):
+        (folder / name).unlink(missing_ok=True)
+    for old in folder.glob(TAKE + ".*"):
+        old.unlink(missing_ok=True)
+    return lib.update(tid, vocal=None)
+
+
+def sung_file(lib: MusicLibrary, track: dict) -> Path | None:
+    """The finished song with the singer's voice, when there is one."""
+    state = track.get("vocal") or {}
+    path = lib.dir(track["id"]) / SUNG
+    return path if state.get("status") == "ready" and path.is_file() else None
+
+
+def dry_file(lib: MusicLibrary, track: dict) -> Path | None:
+    """The tuned voice alone (lip-sync reference for the music video)."""
+    state = track.get("vocal") or {}
+    path = lib.dir(track["id"]) / DRY
+    return path if state.get("status") == "ready" and path.is_file() else None
+
+
+def new_song(lib: MusicLibrary, brief: str, style: str, seconds: object, name: str = "", *,
+             sing: bool = False, voice: str = "nu", lyrics_text: str = "") -> dict:
     brief = (brief or "").strip()[:800]
+    lyrics_text = (lyrics_text or "").strip()[:6000] if sing else ""
+    if not brief and lyrics_text:
+        brief = "Bài hát theo lời: " + " / ".join(lyrics_text.splitlines()[:2])[:200]
     if not brief:
         raise FactoryError("Hãy mô tả bài nhạc bạn muốn (cảm xúc, dùng cho video gì)")
     try:
@@ -301,8 +464,9 @@ def new_song(lib: MusicLibrary, brief: str, style: str, seconds: object, name: s
     except (TypeError, ValueError):
         want = 60
     style = style if style in synth.STYLES else ""
+    extra = {"sing": True, "voice": voice if voice in lyrics.VOICES else "nu", "lyrics_text": lyrics_text} if sing else {}
     return lib.new(name=(name or "").strip()[:60], source="ai", brief=brief, style=style, want_seconds=want,
-                   seed=random.randint(1, 10 ** 6), step="Đang chờ")
+                   seed=random.randint(1, 10 ** 6), step="Đang chờ", **extra)
 
 
 def styles() -> list[dict]:

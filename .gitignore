@@ -14,3 +14,4 @@ __pycache__/
 !.claude/launch.json
 lan-key.txt
 spikes/out/
+.venv/

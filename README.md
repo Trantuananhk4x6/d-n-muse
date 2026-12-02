@@ -234,6 +234,8 @@ Chỉ dùng video mẫu bạn có quyền sử dụng: video của mình, video 
 ## Cài một lần
 
 1. **Bật Docker Desktop**, rồi chạy `start.bat`. Lần đầu build mất khoảng 5-10 phút. Script tự tạo `.env` với key ngẫu nhiên rồi mở Muse Studio.
+   Máy không có Docker (vd. Windows cũ): chạy `start-native.bat`. Script dùng Python + Chrome có sẵn, cài thư viện vào
+   `backend\.venv` và vẫn lưu tài khoản ở `backend\data`. Riêng mốc 120 giây chờ Muse trả lời chat thì chỉ bản Docker có.
 2. **Cài extension lấy đăng nhập**: mở `chrome://extensions` → bật *Developer mode* → *Load unpacked* →
    chọn thư mục `backend\muse2api\extension`.
 3. **Nhập tài khoản Muse**: trong Chrome, mở https://muse.ai và đăng nhập bằng email + mật khẩu tới khi

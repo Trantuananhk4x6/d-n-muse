@@ -292,7 +292,11 @@ def check_clip(lib: Library, qc: FaceQC, clip: Path) -> dict | None:
 def image_people_score(lib: Library, qc: FaceQC, film: dict, scene: dict, image: Path) -> float | None:
     """Keyframe check: the weakest expected person's best face score in a still image.
     None when there is nothing to judge (no people with photos, no large face, checker down)."""
-    people = expected_people(lib, film, scene)
+    return refs_score(qc, expected_people(lib, film, scene), image)
+
+
+def refs_score(qc: FaceQC, people: dict[str, list[Path]], image: Path) -> float | None:
+    """The weakest person's best face score in a still (None: nobody to judge, no face, checker down)."""
     if not people or not qc.available():
         return None
     try:
