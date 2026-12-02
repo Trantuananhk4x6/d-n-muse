@@ -41,6 +41,21 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   KHOÁ GIỌNG in quick/batch only when the prompt has speech
 - `writer.py` screenwriter: `write_script` (bible then one Muse chat per episode, RULES), `import_script` (keeps dialogue), `rewrite_episode`, `clean_scene` (stable scene ids `s`+6hex, `link` = how a shot joins the previous; LINKS), causal story + complete-beat rules
 - `films.py` production: `shot_prompt` modules + tokens ([图1] keyframe/prev frame, faces, [音频1] voice, [视频1] style), `scene_specs` (job `tNN-<sceneId>`, takes group ""), keyframes, takes/pick, `chain_flags` (re-anchor after `MAX_CHAIN`), `join_plan`, `MAX_REFS` budget, ANATOMY/REAL_SKIN + scene `link` lines, film `follow_samples` (scene k = `samples.follow_segments` shot k as [视频1], timing) and `auto_render`, `produce_episode` (assemble + srt + finish_video, recipe cache incl. `EDIT_VERSION`), `join_full`; long quick videos (`long_parts`/`plan_beats`/`long_specs`, owned by the other session's contract)
+- `novel.py` Chuyển thể tiểu thuyết (film form mode "novel", body `novel_text|novel_file` + `rights` required,
+  `minutes_per_chapter`; `POST /api/novel/preview`): `read_book` (.txt .md .docx .pdf .epub spine order),
+  `split_chapters` (Chương/Hồi/Chapter/Quyển… headings, else ~12k parts), `group_chapters` (<= 60 episodes),
+  `scene_plan` (scenes by chapter length); `write_novel` resumable: `digest` per group (summary, beats, verbatim
+  quotes, people + aliases, places) -> one `BIBLE_PROMPT` bible for the whole book (identity.merge) -> each group
+  through `writer._write_episode` with a faithful-adaptation `outline`; book text in films/<fid>/tieu-thuyet.txt
+- `scoring.py` take scoreboard: `take_report(clip)` 0-100 = face 60 (from .face.json median, MATCH full) +
+  picture 40 (.qc.json noise/flicker/cuts), Vietnamese notes; `films.chosen_clip` = editor's pick else `best_of`
+  the finished takes (ties keep the base); Studio film view `scene_state[job].score` + `auto_pick`
+- Muse-only finishing (no GPU here: Intel Iris Xe): `media.LOOKS` film grades (post `look` dien-anh|lanh|tu-nhien|off,
+  default dien-anh = filmic curve + warm temp + grain/vignette/gradfun) and `media.SHARPEN` two-scale unsharp after
+  the lanczos 1080p (tested on real clips: CAS and temporal denoise looked softer); film `takes_per_scene` 1-3 ->
+  `films.ensure_takes` before `render_film` (best-of-N like seed sweeps, `scoring` keeps the winner)
+- Hàng đợi (web/queue.js|css, view `#hang-doi`, nav badge from overview): `Studio.queue()` = running renders
+  (elapsed vs `Store.render_seconds` median), waiting per batch, ETA over `capacity()`, live chores (`CHORE_LABELS`)
 - `identity.py` film identity bible: `film["identity"]` = characters {name, look, cid|portrait} + locations
   {name, look, aliases, image}; `merge`, `analyze` (Muse reads script, tags scenes), `draw` (Muse images),
   `scene_people`/`scene_location` matching used by `films.shot_prompt`; Studio `_resync` after drawing
@@ -86,7 +101,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   đàn tranh, snare/hat/clap/shaker/tom/cymbals/timpani) downloaded once to output/nhac-cu (`install`, Studio
   POST /api/music/instruments); `synth.note`/`drum` play them when `instruments.ready()` (cache key includes it),
   else synth voices (`STAND_IN`); `OCTAVE_FIX` = measured octave of VSCO strings/tranh/glock names; `HIT_SECONDS`
-  trims room tails. Styles `dangian` (đàn tranh, pentatonic) and `piano`; cinematic adds harp `arp` + timpani;
+  trims room tails; flute + horn too (`missing()` = kinds added after a download). Styles `dangian` (đàn tranh +
+  flute lead) and `piano`; cinematic adds harp `arp`, timpani, `horns`. Arrangement: `phrase_melody` (4-bar
+  phrases, chord tones on strong beats, ends home, one line per section kind, `verse_lead`), `lead_voicing`
+  (smallest chord moves), drum accents/ghosts/fills; master = per-stem high-pass + sends into one `reverb_ir`
+  hall (afir irnorm=-1, unit-energy IR, `REVERB_WET`) + post-loudnorm limiter (true peak < -2 dB);
   `music.py` library output/nhac/<id>/track.json (`plan_score` writer JSON -> `normalize_score`/`fit_bars`,
   `fallback_score`, `score_grid` exact grid, `compose` chore `music-<id>`, uploads analysed by `musicqc-<id>`);
   `beatvideo.py` projects output/<mv|gn>-<id>/project.json: mv = `cut_plan` (shots on bar lines, short in big
@@ -108,6 +127,8 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
 - Speed: `Studio.capacity()` (slots = healthy accounts x `Settings.jobs_per_account`), `_lane`/`_hold` give chat/image
   chores the account; `backend/boot_multi.py` (compose entrypoint) swaps muse2api's ACCOUNT_POOL for `MultiJobPool`
   (`MUSE2API_JOBS_PER_ACCOUNT` jobs per account; warm-up/account tests stay exclusive);
+  accounts Meta refuses video for ("không khả dụng cho tài khoản này ở khu vực") are learned into
+  data/no_video_accounts.json and skipped for video leases only (still draw pictures / chat);
   compose patches muse2api first-token 40 s -> `MUSE2API_FIRST_TOKEN_SECONDS`
 - `films.same_place`: chain only inside one location; `GRADES` = one colour grade per film; writer has
   LENSES + camera_note + light fields and DoP rules

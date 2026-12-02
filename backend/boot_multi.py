@@ -14,8 +14,11 @@ account and still block new jobs while they run.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
+import threading
 import time
 
 sys.path.insert(0, "/app")
@@ -29,6 +32,38 @@ PER_ACCOUNT = max(1, int(os.environ.get("MUSE2API_JOBS_PER_ACCOUNT", "1")))
 # after MUSE2API_VIDEO_TIMEOUT (900 s) and a chat after 600 s, so 30 min is safely past any real job.
 # Without this, leaked leases block every account and all new tasks sit "queued" forever.
 LEASE_MAX = float(os.environ.get("MUSE2API_LEASE_MAX_SECONDS", "1800"))
+
+# Some accounts are logged in fine but Meta has no video generation for them ("tính năng tạo video hiện
+# không khả dụng cho tài khoản này ở khu vực của bạn ... giới hạn cố định"). They still draw pictures and
+# chat, so they stay in the pool, but video jobs skip them. Learned from that answer, kept in data/.
+NO_VIDEO_FILE = os.environ.get("MUSE2API_NO_VIDEO_FILE", "/app/data/no_video_accounts.json")
+NO_VIDEO_TEXT = re.compile(r"không khả dụng cho tài khoản|không khả dụng ở khu vực|"
+                           r"not available (?:for|in) (?:this|your) (?:account|region|country)|"
+                           r"unavailable in your (?:region|country)", re.I)
+_job = threading.local()   # the kind ("video", "image", ...) of the job this thread is leasing for
+
+
+def _load_no_video() -> set[str]:
+    try:
+        with open(NO_VIDEO_FILE, encoding="utf-8") as fh:
+            return {str(a) for a in json.load(fh)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+NO_VIDEO: set[str] = _load_no_video()
+
+
+def mark_no_video(account_id: str) -> None:
+    if account_id in NO_VIDEO:
+        return
+    NO_VIDEO.add(account_id)
+    print(f"[boot_multi] account {account_id}: Meta has no video for it, pictures/chat only", flush=True)
+    try:
+        with open(NO_VIDEO_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(NO_VIDEO), fh)
+    except OSError:
+        pass
 
 
 class MultiJobPool(muse2api.AccountPoolManager):
@@ -62,7 +97,8 @@ class MultiJobPool(muse2api.AccountPoolManager):
         accounts held exclusively (warm-up / manual operation) or already at capacity."""
         if exclusive:
             return set(self.busy_accounts)
-        return {a for a in self.busy_accounts if not 0 < self.jobs.get(a, 0) < PER_ACCOUNT}
+        full = {a for a in self.busy_accounts if not 0 < self.jobs.get(a, 0) < PER_ACCOUNT}
+        return full | NO_VIDEO if getattr(_job, "kind", None) == "video" else full
 
     def acquire(self, account_id=None, preferred_id=None, rotate=True, force_rotate=False,
                 timeout=60.0, record_use=True) -> dict:
@@ -125,8 +161,33 @@ class MultiJobPool(muse2api.AccountPoolManager):
             self.cond.notify_all()
 
 
+def _with_kind(run):
+    """Wrap app._run_generation_locked: tell the pool what kind of job is leasing, and learn which
+    account answered "no video here" so later video jobs go elsewhere."""
+    def wrapped(prompt, kind, timeout, account_id=None, *args, **kwargs):
+        used: list[str] = []
+        report = kwargs.get("on_account")
+
+        def track(aid, *more):
+            used.append(aid)
+            if report:
+                report(aid, *more)
+        kwargs["on_account"] = track
+        _job.kind = kind
+        try:
+            return run(prompt, kind, timeout, account_id, *args, **kwargs)
+        except Exception as exc:
+            if kind == "video" and used and NO_VIDEO_TEXT.search(str(exc)):
+                mark_no_video(used[-1])
+            raise
+        finally:
+            _job.kind = None
+    return wrapped
+
+
 if PER_ACCOUNT > 1:
     muse2api.ACCOUNT_POOL = MultiJobPool(muse2api.store)
+    muse2api._run_generation_locked = _with_kind(muse2api._run_generation_locked)
     print(f"[boot_multi] {PER_ACCOUNT} parallel jobs per Muse account", flush=True)
 
 if __name__ == "__main__":
