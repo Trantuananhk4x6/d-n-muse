@@ -92,6 +92,18 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `beatvideo.py` projects output/<mv|gn>-<id>/project.json: mv = `cut_plan` (shots on bar lines, short in big
   sections) + `write_shots` + `mv_specs` (song slice [音频1]); gn = voice pieces -> `voice_specs` (lip sync,
   chained); `Studio._produce_beat` -> `beatvideo.assemble` (exact frames per span, original sound underneath)
+- Singer (Muse has no singing API; it only sings inside a video clip): track `sing`/`voice` -> `lyrics.py`
+  (`write` writer lyrics per sung section, `from_text` user paragraphs by role: chorus = repeated/2nd paragraph,
+  `ensure_verse`, `melody` = one note per syllable, Vietnamese tones steer the contour, chord tones on strong
+  beats, identical lines = identical tune, `cues` karaoke subtitles). Instrumental drops the lead hook
+  (`score["vocal"]`), guide = + `synth.melody_stem` (giai-dieu.m4a). Booth (tab Phòng thu, Web Audio capture,
+  latency offset) or upload -> POST /api/music/<id>/vocal (raw) -> `music.save_take` + `sing` chore `vocal-<id>`:
+  `vocal.prepare` (align, denoise) -> `vocal.tune` (`tune_plan` NSDF pitch per note -> written note when within
+  `NEAR` cents else nearest key note; `render_tuned` rubberband formant=preserved segments + crossfades) ->
+  `vocal.mix_song` (vocal chain + plate, instrumental ducked, -14 LUFS) = bai-hat.m4a. MV `singer`: "voice"
+  (dry vocal slice [音频1], lip sync, finished mix underneath) | "muse" (guide slice [音频1], Muse sings the
+  words; `beatvideo.muse_vocal` pulls each sung clip's voice, `snap_plan` to the key, mixes over the instrumental);
+  `lyric_subs` burns `lyrics.cues`. web/music.js = tabs (Sáng tác, Thư viện, Phòng thu, MV, Giọng nói, Đã làm)
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

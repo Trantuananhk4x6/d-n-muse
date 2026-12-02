@@ -466,7 +466,7 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
                 if style["drums"] != "none":
                     mix.add("drums", bs + bar - 1.8, drum("riser"), 0.8)
             # hook melody in the big sections
-            if level == "high" and style.get("lead"):
+            if level == "high" and style.get("lead") and not score.get("vocal"):   # a singer owns the tune
                 for at, length, deg in hook:
                     if b % 2 == int(at // 4):
                         m = degree_midi(deg, scale, key)
@@ -479,23 +479,35 @@ def render_stems(score: dict, folder: Path) -> tuple[dict[str, Path], float]:
         mix.add("pad", t0, note(style["pad"], m, int(TAIL * SR)), 0.6)
 
     folder.mkdir(parents=True, exist_ok=True)
-    paths = {}
-    for name, buf in mix.stems.items():
-        peak = max(1e-6, max(abs(x) for x in buf))
-        scale_to = 0.89 / peak * 32767
-        path = folder / f"{name}.wav"
-        with wave.open(str(path), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(SR)
-            w.writeframes(struct.pack(f"<{len(buf)}h", *(int(x * scale_to) for x in buf)))
-        paths[name] = path
-    return paths, seconds
+    return {name: _write_stem(buf, folder / f"{name}.wav") for name, buf in mix.stems.items()}, seconds
+
+
+def _write_stem(buf: list[float], path: Path) -> Path:
+    peak = max(1e-6, max(abs(x) for x in buf))
+    scale_to = 0.89 / peak * 32767
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(struct.pack(f"<{len(buf)}h", *(int(x * scale_to) for x in buf)))
+    return path
+
+
+def melody_stem(lines: list[dict], seconds: float, folder: Path) -> Path:
+    """The sung melody played on a soft lead (the guide the singer follows in the booth)."""
+    mix = Mix(seconds)
+    for line in lines:
+        for n in line.get("notes") or []:
+            mix.add("melody", n["t"], note("whistle", n["midi"], int(max(0.12, n["d"]) * SR)), 0.9)
+    folder.mkdir(parents=True, exist_ok=True)
+    buf = mix.stems.get("melody") or [0.0] * mix.n
+    return _write_stem(buf, folder / "melody.wav")
 
 
 STEM_MIX = {   # gain, left, right, reverb send
     "kick": (0.95, 1.0, 1.0, False), "drums": (0.6, 0.85, 1.0, False), "bass": (0.8, 1.0, 1.0, False),
     "pad": (0.42, 1.0, 1.0, True), "keys": (0.62, 1.0, 0.8, True), "lead": (0.5, 0.9, 1.0, True),
+    "melody": (0.85, 1.0, 1.0, True),
 }
 
 

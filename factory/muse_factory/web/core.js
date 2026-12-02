@@ -38,7 +38,7 @@ export async function api(path, body) {
 export function postRaw(url, file, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${url}?name=${encodeURIComponent(file.name)}`);
+    xhr.open("POST", `${url}${url.includes("?") ? "&" : "?"}name=${encodeURIComponent(file.name)}`);
     xhr.setRequestHeader("X-Studio", "1");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100)); };
     xhr.onload = () => {

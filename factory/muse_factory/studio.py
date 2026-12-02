@@ -11,6 +11,7 @@ import io
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import re
 import secrets
@@ -62,6 +63,8 @@ from . import remix as remixlib
 from . import audio, beatvideo
 from .library import new_id
 from . import instruments
+from . import lyrics as lyricslib
+from . import music as musiclib
 from .music import MusicLibrary, compose as compose_song, new_song, styles as music_styles
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -349,6 +352,8 @@ class Studio:
         for track in self.songs.tracks():
             if track.get("status") == "working":
                 self.track_action(track["id"], "retry", {})
+            elif (track.get("vocal") or {}).get("status") == "working" and (track.get("vocal") or {}).get("take"):
+                self._sing(track["id"])
         by_id = {c["id"]: c for c in self.lib.characters()}
         for p in self.beat_list():
             cast = [by_id[c] for c in p.get("cast_ids") or [] if c in by_id]
@@ -1925,9 +1930,20 @@ class Studio:
         folder = self.songs.dir(tr["id"])
         url = self._media_url(folder / tr["file"]) if tr.get("file") else None
         view = {k: tr.get(k) for k in ("id", "name", "source", "brief", "style", "status", "step",
-                                       "warning", "seconds", "bpm", "sections", "created")}
+                                       "warning", "seconds", "bpm", "sections", "created", "sing", "voice")}
+        state = tr.get("vocal") or {}
+        sung = musiclib.sung_file(self.songs, tr)
+        guide = folder / tr["guide"] if tr.get("guide") else None
         return {**view, "url": url, "bars": len(tr.get("bars") or []), "busy": tr.get("status") == "working",
-                "error": _show_error(tr.get("error"))}
+                "error": _show_error(tr.get("error")), "composed": bool((tr.get("score") or {}).get("sections")),
+                "lyrics": lyricslib.text_of(tr.get("lyrics") or [], tr.get("score") or {}) if tr.get("lyrics") else "",
+                "lines": [{"text": ln["text"], "start": ln["start"], "end": ln["end"],
+                           "notes": [[n["t"], n["d"], n["syl"]] for n in ln["notes"]]} for ln in tr.get("lines") or []],
+                "guide_url": self._media_url(guide) if guide and guide.is_file() else None,
+                "vocal": {"status": state.get("status"), "step": state.get("step"), "strength": state.get("strength"),
+                          "offset": state.get("offset"), "error": _show_error(state.get("error")),
+                          "busy": self._busy(f"vocal-{tr['id']}") or self._busy(f"lyrics-{tr['id']}"),
+                          "url": self._media_url(sung) if sung else None} if state else None}
 
     def music(self) -> dict:
         return {"tracks": [self._track_view(t) for t in self.songs.tracks()], "styles": music_styles(),
@@ -1953,7 +1969,8 @@ class Studio:
 
     def compose_music(self, body: dict) -> dict:
         track = new_song(self.songs, str(body.get("brief") or ""), str(body.get("style") or ""),
-                         body.get("seconds") or 60, str(body.get("name") or ""))
+                         body.get("seconds") or 60, str(body.get("name") or ""), sing=bool(body.get("sing")),
+                         voice=str(body.get("voice") or "nu"), lyrics_text=str(body.get("lyrics") or ""))
         self._compose(track["id"])
         return self._track_view(track)
 
@@ -1982,7 +1999,36 @@ class Studio:
             else:
                 self._chore(f"musicqc-{tid}", lambda: self.songs.analyse(tid))
             return {"ok": True}
+        if verb == "lyrics":                     # new / edited lyrics: melody, guide, re-tuned voice
+            text = str(body.get("text") or "")[:6000]
+            musiclib.check_lyrics(track, text)
+            voice = str(body.get("voice") or "")
+            self.songs.update(tid, status="working", step="Đang chờ", error=None)
+            self._chore(f"lyrics-{tid}", lambda: musiclib.set_lyrics(self.songs, tid, text, voice))
+            return {"ok": True}
+        if verb == "retune":                     # same take, another tuning strength / alignment
+            offset = body.get("offset")
+            strength = str(body.get("strength") or "")
+            if not (track.get("vocal") or {}).get("take"):
+                raise FactoryError("Chưa có giọng hát cho bài này")
+            self._sing(tid, None if offset is None else _signed(offset), strength or None)
+            return {"ok": True}
+        if verb == "unvocal":
+            musiclib.drop_vocal(self.songs, tid)
+            return {"ok": True}
         raise LookupError(verb)
+
+    def upload_take(self, tid: str, filename: str, stream, size: int, offset: float, strength: str) -> dict:
+        """A take from the recording booth (or an uploaded a-cappella file) for one song."""
+        musiclib.save_take(self.songs, tid, filename, stream, size, offset, strength)
+        self._sing(tid)
+        return self._track_view(self.songs.track(tid))
+
+    def _sing(self, tid: str, offset: float | None = None, strength: str | None = None) -> None:
+        state = dict(self.songs.track(tid).get("vocal") or {})
+        state.update(status="working", step="Đang chờ", error=None)
+        self.songs.update(tid, vocal=state)
+        self._chore(f"vocal-{tid}", lambda: musiclib.sing(self.songs, tid, offset=offset, strength=strength))
 
     # ---- videos from sound (music video / voice) ----------------------------------
     VOICE_MAX = 600   # seconds of voice per video
@@ -2034,7 +2080,7 @@ class Studio:
             store.close()
         final = batch_dir(self.s, p["batch"]) / "final" / "video.mp4"
         view = {k: p.get(k) for k in ("batch", "kind", "title", "status", "step", "warning", "created",
-                                      "aspect", "shots", "seconds", "cast")}
+                                      "aspect", "shots", "seconds", "cast", "singer")}
         return {**view, "error": _show_error(p.get("error")), "counts": counts,
                 "running": self.running(p["batch"]), "url": self._media_url(final),
                 "label": beatvideo.KINDS[p["kind"]]}
@@ -2076,10 +2122,21 @@ class Studio:
                    "brief": text}
         if kind == "mv":
             track = self.songs.track(str(body.get("track") or ""))
-            if not text:
+            if not text and not body.get("singer"):
                 raise FactoryError("Hãy mô tả ý tưởng video cho bài nhạc")
             shots = self._shots(track, body)
             sing = body.get("sing")
+            singer = str(body.get("singer") or "")
+            if singer not in beatvideo.SINGERS:
+                raise FactoryError("Chọn cách ca sĩ hát")
+            if singer and not track.get("lines"):
+                raise FactoryError("Bài này chưa có lời. Thêm lời ở thư viện nhạc để có ca sĩ hát")
+            if singer == "voice" and not musiclib.sung_file(self.songs, track):
+                raise FactoryError("Bài này chưa có giọng hát đã thu. Vào Phòng thu để thu hoặc tải giọng lên")
+            if singer and not text:
+                text = f"MV ca nhạc: {(project['cast'] or ['ca sĩ'])[0]} hát bài {track.get('name') or ''}"
+                project["brief"] = text
+            project.update(singer=singer, voice=track.get("voice") or "nu", lyric_subs=bool(body.get("lyric_subs")))
             project.update(track=track["id"], shot_list=shots, title=str(body.get("title") or "").strip()[:80] or track.get("name"),
                            bpm=track.get("bpm"), spans=[[s["start"], s["end"]] for s in shots], shots=len(shots),
                            seconds=round(shots[-1]["end"] - shots[0]["start"], 1),
@@ -2109,15 +2166,25 @@ class Studio:
         folder = batch_dir(self.s, batch)
         p = beatvideo.read_project(folder)
         try:
+            track = self.songs.track(p["track"])
+            singer = p.get("singer") or ""
+            lines = track.get("lines") if singer else None
+            sung = {s["i"]: w for s in shots if (w := beatvideo.sung_words(lines or [], s))} if lines else {}
             self._set_beat(batch, step=f"AI đang viết {len(shots)} cảnh")
             texts, warning = beatvideo.write_shots(self.slow, p["brief"], shots, p["cast"],
-                                                   float(p.get("bpm") or 0), bool(p.get("sing")))
+                                                   float(p.get("bpm") or 0), bool(p.get("sing")), sung)
             self._set_beat(batch, step="Đang cắt nhạc cho từng cảnh", warning=warning)
-            budget = batchlib.MAX_REFS - (1 if p.get("rhythm") else 0)
+            budget = batchlib.MAX_REFS - (1 if p.get("rhythm") or singer else 0)
             people = cast_people(self.lib, cast, min(budget, 6))
-            song = self.songs.file(self.songs.track(p["track"]))
+            song = self.songs.file(track)
+            ref = None
+            if singer == "voice":
+                ref = musiclib.dry_file(self.songs, track)
+            elif singer == "muse":
+                guide = self.songs.dir(track["id"]) / (track.get("guide") or musiclib.GUIDE)
+                ref = guide if guide.is_file() else song
             specs = beatvideo.mv_specs(p, shots, texts, people, p.get("mode") or "", song, folder / "refs",
-                                       p["aspect"], bool(p.get("rhythm")))
+                                       p["aspect"], bool(p.get("rhythm")), lines=lines, singer_ref=ref)
             self._start_beat(batch, specs, p)
         except Exception as exc:
             self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
@@ -2174,8 +2241,25 @@ class Studio:
             spans = [(float(a), float(b)) for a, b in p["spans"]][:len(clips)]
             dest = folder / "final" / "video.mp4"
             if p["kind"] == "mv":
-                sound = self.songs.file(self.songs.track(p["track"]))
-                beatvideo.assemble(clips, spans, sound, dest, p["aspect"], skip_head=True)
+                track = self.songs.track(p["track"])
+                sound = self.songs.file(track)
+                singer = p.get("singer") or ""
+                lines = track.get("lines") or []
+                if singer == "voice":
+                    sound = musiclib.sung_file(self.songs, track) or sound
+                elif singer == "muse" and lines:
+                    self._set_beat(batch, step="Đang lấy giọng ca sĩ AI, chỉnh cao độ và trộn với nhạc")
+                    shots = p.get("shot_list") or []
+                    flags = [bool(beatvideo.sung_words(lines, s)) for s in shots][:len(clips)]
+                    flags += [False] * (len(clips) - len(flags))
+                    made = beatvideo.muse_vocal(clips, spans, flags, track.get("score") or {}, sound,
+                                                folder / "final" / "bai-hat.m4a", float(track.get("seconds") or 0)
+                                                or audio.seconds_of(sound))
+                    sound = made or sound
+                cues = lyricslib.cues(lyricslib.lines_between(lines, spans[0][0], spans[-1][1]), spans[0][0]) \
+                    if singer and p.get("lyric_subs") else None
+                beatvideo.assemble(clips, spans, sound, dest, p["aspect"], skip_head=True, cues=cues,
+                                   burn=bool(cues))
             else:
                 bed = self.songs.file(self.songs.track(p["music"])) if p.get("music") else None
                 beatvideo.assemble(clips, spans, self._voice_dir() / p["voice"], dest, p["aspect"],
@@ -2218,6 +2302,14 @@ def _num(value: object) -> float:
         return max(0.0, float(value))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0.0
+
+
+def _signed(value: object) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
 
 
 def _show_error(msg: str | None) -> str | None:
@@ -2539,6 +2631,14 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["video.mp4"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
                 return self._guard(lambda: self._json(200, studio.remix_upload(name, self.rfile, size)))
+            m = re.match(r"^/api/music/([0-9a-z]+)/vocal$", path)
+            if m:  # a take from the booth / an a-cappella upload, streamed to disk
+                query = parse_qs(urlparse(self.path).query)
+                name = (query.get("name") or ["giong.webm"])[0]
+                size = int(self.headers.get("Content-Length") or 0)
+                return self._guard(lambda: self._json(200, studio.upload_take(
+                    m.group(1), name, self.rfile, size, _signed((query.get("offset") or ["0"])[0]),
+                    (query.get("strength") or ["vua"])[0])))
             if path in ("/api/music/upload", "/api/voice/upload"):  # raw audio body, streamed to disk
                 name = (parse_qs(urlparse(self.path).query).get("name") or ["nhac.mp3"])[0]
                 size = int(self.headers.get("Content-Length") or 0)
@@ -2620,7 +2720,7 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.install_instruments())
                 if path == "/api/music/compose":
                     return self._json(200, studio.compose_music(self._body()))
-                m = re.match(r"^/api/music/([0-9a-z]+)/(delete|save|retry)$", path)
+                m = re.match(r"^/api/music/([0-9a-z]+)/(delete|save|retry|lyrics|retune|unvocal)$", path)
                 if m:
                     return self._json(200, studio.track_action(m.group(1), m.group(2), self._body()))
                 if path == "/api/beatvideos":
