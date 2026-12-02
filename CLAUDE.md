@@ -104,6 +104,11 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   (dry vocal slice [音频1], lip sync, finished mix underneath) | "muse" (guide slice [音频1], Muse sings the
   words; `beatvideo.muse_vocal` pulls each sung clip's voice, `snap_plan` to the key, mixes over the instrumental);
   `lyric_subs` burns `lyrics.cues`. web/music.js = tabs (Sáng tác, Thư viện, Phòng thu, MV, Giọng nói, Đã làm)
+- Beat-video face lock (project `face_lock`, default on, like films' khoá mặt): `beatvideo.mv_face_targets` (shots
+  naming the cast + the singer while singing) / `voice_anchors` (first piece, then every `MAX_CHAIN`+1; unchained
+  pieces all) -> `Studio._beat_faces` chore `keyframes-<batch>` (Muse lane) -> `draw_keyframe` (face photos,
+  redrawn < `KEY_MATCH` via `likeness.refs_score`) -> output/<batch>/khung/NNN.webp = [图1] + `FRAME_LINE`, faces
+  offset 1; then `_mv_jobs` / `_voice_jobs` queue the clips. A failed still = shot renders from photos as before
 - `publish.py` per-episode cover + caption ("Gói đăng")
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)

@@ -212,8 +212,13 @@ class StudioHttpTest(unittest.TestCase):
         shots = json.loads(body)["shots"]
         self.assertGreater(shots, 2)
         made = []
+
+        def still(client, body, people, mode, aspect, dest, **kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"webp")
+            return dest, 0.5
         with mock.patch.object(beatvideo, "assemble", lambda clips, spans, sound, dest, aspect, **kw: made.append(
-                (len(clips), spans[0][0], sound.name, kw))):
+                (len(clips), spans[0][0], sound.name, kw))), mock.patch.object(beatvideo, "draw_keyframe", still):
             code, body, _ = self.call("/api/beatvideos", {"kind": "mv", "track": tid, "pace": "nhanh",
                                                           "brief": "Lan thay mặt cô gái nhảy trên phố", "cast": []})
             self.assertEqual(code, 200, body)
@@ -227,6 +232,8 @@ class StudioHttpTest(unittest.TestCase):
         self.assertTrue(sent["images"][0].startswith("data:audio/"))          # the song slice for the rhythm
         self.assertIn("NHỊP NHẠC: [音频1]", sent["prompt"])
         self.assertIn("CHỈ lấy khuôn mặt", sent["prompt"])                      # "thay mặt" -> face swap only
+        self.assertIn("KHUNG MỞ ĐẦU", sent["prompt"])                           # khoá mặt: starts from a still
+        self.assertEqual(len(sent["images"]), 3)                                 # song slice, still, face
         cast = json.loads((self.settings.output_dir / batch / "cast.json").read_text(encoding="utf-8"))
         self.assertEqual(set(map(tuple, cast.values())), {(lan["id"],)})
         project = json.loads(self.call("/api/music")[1])["projects"][0]

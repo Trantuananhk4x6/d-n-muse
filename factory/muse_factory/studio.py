@@ -2119,7 +2119,7 @@ class Studio:
         project = {"batch": batch, "kind": kind, "created": time.time(), "aspect": aspect, "status": "planning",
                    "step": "Đang chuẩn bị", "error": None, "cast": [c["name"] for c in cast],
                    "cast_ids": [c["id"] for c in cast], "mode": lock_mode(text, str(body.get("lock_mode") or "")),
-                   "brief": text}
+                   "brief": text, "face_lock": body.get("face_lock", True) is not False}
         if kind == "mv":
             track = self.songs.track(str(body.get("track") or ""))
             if not text and not body.get("singer"):
@@ -2163,6 +2163,7 @@ class Studio:
         return self._beat_view(project)
 
     def _plan_mv(self, batch: str, shots: list[dict], cast: list[dict]) -> None:
+        """Write a picture per shot, then (face lock) draw first frames, then queue the shots."""
         folder = batch_dir(self.s, batch)
         p = beatvideo.read_project(folder)
         try:
@@ -2173,8 +2174,30 @@ class Studio:
             self._set_beat(batch, step=f"AI đang viết {len(shots)} cảnh")
             texts, warning = beatvideo.write_shots(self.slow, p["brief"], shots, p["cast"],
                                                    float(p.get("bpm") or 0), bool(p.get("sing")), sung)
-            self._set_beat(batch, step="Đang cắt nhạc cho từng cảnh", warning=warning)
-            budget = batchlib.MAX_REFS - (1 if p.get("rhythm") or singer else 0)
+            self._set_beat(batch, texts=texts, warning=warning)
+            targets = beatvideo.mv_face_targets(shots, texts, p["cast"], lines, singer) \
+                if p.get("face_lock", True) and cast else {}
+            if targets:
+                people = cast_people(self.lib, cast, 6)
+                jobs = {i: (texts[i - 1], [x for x in people if x[0] in who]) for i, who in targets.items()}
+                self._beat_faces(batch, jobs, lambda: self._mv_jobs(batch, cast))
+                return
+            self._mv_jobs(batch, cast)
+        except Exception as exc:
+            self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+            raise
+
+    def _mv_jobs(self, batch: str, cast: list[dict]) -> None:
+        folder = batch_dir(self.s, batch)
+        p = beatvideo.read_project(folder)
+        try:
+            shots = p["shot_list"]
+            track = self.songs.track(p["track"])
+            singer = p.get("singer") or ""
+            lines = track.get("lines") if singer else None
+            self._set_beat(batch, step="Đang cắt nhạc cho từng cảnh")
+            frames = self._beat_frames(folder, p)
+            budget = batchlib.MAX_REFS - (1 if p.get("rhythm") or singer else 0) - (1 if frames else 0)
             people = cast_people(self.lib, cast, min(budget, 6))
             song = self.songs.file(track)
             ref = None
@@ -2183,22 +2206,88 @@ class Studio:
             elif singer == "muse":
                 guide = self.songs.dir(track["id"]) / (track.get("guide") or musiclib.GUIDE)
                 ref = guide if guide.is_file() else song
-            specs = beatvideo.mv_specs(p, shots, texts, people, p.get("mode") or "", song, folder / "refs",
-                                       p["aspect"], bool(p.get("rhythm")), lines=lines, singer_ref=ref)
+            specs = beatvideo.mv_specs(p, shots, p["texts"], people, p.get("mode") or "", song, folder / "refs",
+                                       p["aspect"], bool(p.get("rhythm")), lines=lines, singer_ref=ref,
+                                       keyframes=frames)
             self._start_beat(batch, specs, p)
         except Exception as exc:
             self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
             raise
 
+    BEAT_FACE_WORKERS = 2
+
+    def _beat_faces(self, batch: str, jobs: dict[int, tuple[str, list]], then: Callable[[], None]) -> None:
+        """Khoá mặt for a music / voice video: one face-checked first frame per shot (Muse images,
+        in the Muse lane), then `then` queues the clips. A still that fails leaves its shot
+        without one (it renders from the face photos as before)."""
+        folder = batch_dir(self.s, batch)
+        p = beatvideo.read_project(folder)
+        mode, aspect = p.get("mode") or "", p["aspect"]
+        self._set_beat(batch, step=f"Khoá mặt: đang vẽ khung mở đầu 0/{len(jobs)}", keyframes={})
+        count = [0]
+
+        def one(item: tuple[int, tuple[str, list]]) -> None:
+            i, (body, people) = item
+            refs = {x[0]: [Path(r) for r in x[2]] for x in people if x[2] and (x[3] if len(x) > 3 else kinds.HUMAN) == kinds.HUMAN}
+            try:
+                _path, score = beatvideo.draw_keyframe(
+                    self.slow, body, people, mode, aspect, folder / "khung" / f"{i:03d}.webp",
+                    score=lambda img: likeness.refs_score(self.faceqc, refs, img))
+                with self.lock:
+                    fresh = beatvideo.read_project(folder)
+                    fresh.setdefault("keyframes", {})[str(i)] = {"file": f"{i:03d}.webp", "score": score}
+                    beatvideo.save_project(folder, fresh)
+            except (ApiError, FactoryError, OSError, ValueError):
+                pass
+            with self.lock:
+                count[0] += 1
+            self._set_beat(batch, step=f"Khoá mặt: đang vẽ khung mở đầu {count[0]}/{len(jobs)}")
+
+        def run() -> None:
+            try:
+                with ThreadPoolExecutor(self.BEAT_FACE_WORKERS) as pool:
+                    list(pool.map(one, sorted(jobs.items())))
+            except Exception as exc:
+                self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+                raise
+        self._chore(f"keyframes-{batch}", run, done=then)
+
+    @staticmethod
+    def _beat_frames(folder: Path, p: dict) -> dict[int, Path]:
+        frames = {}
+        for key, item in (p.get("keyframes") or {}).items():
+            path = folder / "khung" / item["file"]
+            if path.is_file():
+                frames[int(key)] = path
+        return frames
+
     def _plan_voice(self, batch: str, cast: list[dict]) -> None:
         folder = batch_dir(self.s, batch)
         p = beatvideo.read_project(folder)
         try:
+            people = cast_people(self.lib, cast[:2], 5)
+            if p.get("face_lock", True) and people:
+                scene = p.get("brief") or "Một người nói chuyện tự nhiên với người xem."
+                jobs = {n: (f"{scene.strip()} Góc máy: {beatvideo.CAMERAS[(n - 1) % len(beatvideo.CAMERAS)]}. "
+                            f"{p['cast'][0]} đang nói, miệng hơi mở.", people)
+                        for n in beatvideo.voice_anchors(len(p["spans"]), bool(p.get("chain")))}
+                self._beat_faces(batch, jobs, lambda: self._voice_jobs(batch, cast))
+                return
+            self._voice_jobs(batch, cast)
+        except Exception as exc:
+            self._set_beat(batch, status="failed", step="", error=str(exc)[:300])
+            raise
+
+    def _voice_jobs(self, batch: str, cast: list[dict]) -> None:
+        folder = batch_dir(self.s, batch)
+        p = beatvideo.read_project(folder)
+        try:
             self._set_beat(batch, step="Đang cắt giọng theo từng câu")
-            people = cast_people(self.lib, cast[:2], 6)
+            people = cast_people(self.lib, cast[:2], 5)
             specs = beatvideo.voice_specs([tuple(x) for x in p["spans"]], p["lines"], self._voice_dir() / p["voice"],
                                           folder / "refs", p["cast"][0] if p["cast"] else "", p.get("brief") or "",
-                                          people, p.get("mode") or "", p["aspect"], bool(p.get("chain")))
+                                          people, p.get("mode") or "", p["aspect"], bool(p.get("chain")),
+                                          keyframes=self._beat_frames(folder, p))
             self._start_beat(batch, specs, p)
         except Exception as exc:
             self._set_beat(batch, status="failed", step="", error=str(exc)[:300])

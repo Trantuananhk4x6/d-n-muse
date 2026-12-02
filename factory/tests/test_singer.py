@@ -199,5 +199,68 @@ class SingerSpecsTest(unittest.TestCase):
         self.assertIn("HÁT NHÉP", beatvideo.singer_line("Lan", "a b", "voice", "Giọng nữ", 100))
 
 
+class FaceLockTest(unittest.TestCase):
+    """Music / voice videos start shots with people from a face-checked still (khoá mặt)."""
+
+    def test_targets_are_shots_that_show_the_cast(self) -> None:
+        sections = lyrics.from_text(LYRICS, SCORE)
+        lines = lyrics.melody(SCORE, sections)
+        bar = 240 / SCORE["bpm"]
+        shots = [{"i": 1, "start": 0.0, "end": 4 * bar}, {"i": 2, "start": 4 * bar, "end": 6 * bar},
+                 {"i": 3, "start": 0.0, "end": 1.0}]
+        texts = ["Phố đêm vắng, đèn vàng", "Cận mặt Lan nhìn mưa", "Minh và lan đạp xe"]
+        self.assertEqual(beatvideo.mv_face_targets(shots, texts, ["Lan", "Minh"], None, ""), {2: ["Lan"], 3: ["Lan", "Minh"]})
+        sung = beatvideo.mv_face_targets(shots, ["Phố đêm", "Cảnh mưa rơi", "x"], ["Lan"], lines, "muse")
+        self.assertEqual(sung, {2: ["Lan"]})                                     # the singer, while singing
+        self.assertEqual(beatvideo.named("Lananh cười", ["Lan"]), [])
+
+    def test_voice_pieces_reanchor_every_few_pieces(self) -> None:
+        self.assertEqual(beatvideo.voice_anchors(11, True), [1, 6, 11])
+        self.assertEqual(beatvideo.voice_anchors(3, False), [1, 2, 3])
+
+    def test_specs_start_from_the_still_and_number_faces_after_it(self) -> None:
+        people = [("Lan", "", ("mat-1.jpg", "mat-2.jpg"), "nguoi")]
+        shots = [{"i": 1, "start": 0.0, "end": 3.0, "level": "mid", "section": ""},
+                 {"i": 2, "start": 3.0, "end": 6.0, "level": "mid", "section": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            real = audio.cut
+            audio.cut = lambda src, dest, start, seconds, fade=0.0: dest
+            try:
+                specs = beatvideo.mv_specs({"bpm": 100}, shots, ["Lan đi", "Lan ngồi"], people, "", Path(tmp) / "nhac.m4a",
+                                           Path(tmp), "9:16", True, keyframes={2: Path(tmp) / "khung.webp"})
+                pieces = [(0.0, 4.0), (4.0, 8.0), (8.0, 12.0)]
+                voice = beatvideo.voice_specs(pieces, ["a", "b", "c"], Path(tmp) / "g.m4a", Path(tmp), "Lan", "quán cà phê",
+                                              people, "", "9:16", True, keyframes={1: Path(tmp) / "k1.webp"})
+            finally:
+                audio.cut = real
+        self.assertNotIn("KHUNG MỞ ĐẦU", specs[0].prompt)
+        self.assertIn("[图1][图2]", specs[0].prompt)
+        self.assertIn("KHUNG MỞ ĐẦU", specs[1].prompt)
+        self.assertIn("[图2][图3]", specs[1].prompt)                             # faces after the still
+        self.assertEqual([Path(x).name for x in specs[1].images], ["nhac-002.m4a", "khung.webp", "mat-1.jpg", "mat-2.jpg"])
+        self.assertEqual([Path(x).name for x in voice[0].images], ["giong-001.m4a", "k1.webp", "mat-1.jpg", "mat-2.jpg"])
+        self.assertEqual((voice[0].chain, voice[1].chain, voice[1].after), (False, True, "p001"))
+        self.assertIn("[图2][图3]", voice[1].prompt)                             # [图1] = the chained frame
+
+    def test_drifted_still_is_redrawn_and_the_best_kept(self) -> None:
+        from test_characters import fake_muse_images
+        client = fake_muse_images()
+        scores = iter([0.2, 0.31, 0.25])
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "khung" / "002.webp"
+            face = Path(tmp) / "mat.jpg"
+            face.write_bytes(b"jpeg")
+            path, score = beatvideo.draw_keyframe(client, "Lan cười", [("Lan", "", (str(face),), "nguoi")], "", "9:16",
+                                                  dest, score=lambda img: next(scores), poll=lambda s: None)
+            self.assertEqual((path, score), (dest, 0.31))
+            self.assertIn(b"task2", dest.read_bytes())                          # the second (best) drawing
+            self.assertEqual(sorted(p.name for p in dest.parent.iterdir()), ["002.webp"])
+            self.assertIn("KHOÁ", client.create_image.call_args.args[0])
+            client = fake_muse_images()
+            _path, score = beatvideo.draw_keyframe(client, "x", [], "", "9:16", Path(tmp) / "k.webp", score=lambda img: None,
+                                                   poll=lambda s: None)
+            self.assertEqual((score, client.create_image.call_count), (None, 1))  # checker down: one drawing
+
+
 if __name__ == "__main__":
     unittest.main()

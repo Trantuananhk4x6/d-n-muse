@@ -617,7 +617,7 @@ function preview() {
 function mvBody() {
   return { kind: "mv", track: mv.track, brief: $("#mv-brief").value, title: $("#mv-title").value,
     cast: [...mv.cast], lock_mode: mv.lock, aspect: mv.aspect, pace: mv.pace, singer: mv.singer,
-    lyric_subs: $("#mv-subs").checked,
+    lyric_subs: $("#mv-subs").checked, face_lock: $("#mv-facelock").checked,
     start: Number($("#mv-start").value) || 0, end: Number($("#mv-end").value) || 0,
     rhythm: $("#mv-rhythm").checked, sing: $("#mv-sing").value === "auto" ? "auto" : $("#mv-sing").value === "yes" };
 }
@@ -647,6 +647,8 @@ function mvPanel() {
         h("option", { value: "no", text: "Không, chỉ hình ảnh" }))))),
     step(3, "Nhân vật và câu chuyện",
       block("Nhân vật giữ mặt", castBox, seg(LOCKS, () => mv.lock, (v) => { mv.lock = v; }, "Cách thay nhân vật")),
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "mv-facelock", checked: true }),
+        h("span", { text: "Khoá mặt: mỗi cảnh có nhân vật bắt đầu từ một khung hình vẽ theo ảnh thật (tốn thêm lượt vẽ ảnh, mặt giữ đều giữa các cảnh)" })),
       field("Ý tưởng video", brief, "Có ca sĩ hát thì có thể để trống: AI tự dựng MV theo lời bài hát.")),
     step(4, "Hình và nhịp",
       h("div", { class: "field-row" },
@@ -726,6 +728,8 @@ function gnPanel() {
         placeholder: "Dán lời để làm phụ đề và giúp Muse khớp khẩu hình chuẩn hơn" }))),
     step(2, "Người nói",
       block("Nhân vật (người đầu tiên là người nói)", castBox, seg(LOCKS, () => gn.lock, (v) => { gn.lock = v; }, "Cách thay nhân vật")),
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "gn-facelock", checked: true }),
+        h("span", { text: "Khoá mặt: mỗi cảnh có nhân vật bắt đầu từ một khung hình vẽ theo ảnh thật (tốn thêm lượt vẽ ảnh, mặt giữ đều giữa các cảnh)" })),
       field("Bối cảnh", h("textarea", { id: "gn-scene", rows: 2, maxlength: 1500, oninput: () => gnPicker.render(),
         placeholder: "Lan ngồi ở quầy bar quán cà phê, ánh nắng chiều qua cửa kính, nói chuyện thân mật với người xem" }))),
     step(3, "Hoàn thiện",
@@ -745,7 +749,8 @@ function gnPanel() {
           const r = await act("/api/beatvideos", "Đang cắt giọng, Muse sẽ dựng từng đoạn", {
             kind: "gn", upload: gn.upload.upload, transcript: $("#gn-text").value, brief: $("#gn-scene").value,
             title: $("#gn-title").value, cast: [...gn.cast], lock_mode: gn.lock, aspect: gn.aspect,
-            music: $("#gn-music").value, subtitles: $("#gn-subs").checked, chain: $("#gn-chain").checked });
+            music: $("#gn-music").value, subtitles: $("#gn-subs").checked, chain: $("#gn-chain").checked,
+            face_lock: $("#gn-facelock").checked });
           e.target.disabled = false;
           if (r) showTab("da-lam");
         } })));
