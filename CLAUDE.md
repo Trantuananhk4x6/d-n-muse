@@ -133,6 +133,10 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   real frame = 110 samples) shifts the take once (`aligned`, `auto_shift`); a later manual nudge is kept.
   AI-singer pieces are loudnormed to -18 LUFS with soft ends (`clip_voice`)
 - `publish.py` per-episode cover + caption ("Gói đăng")
+- `stills.py` Phim từ ảnh (idea from iMuse 1.4): film post `stills` -> `films.produce_episode` uses
+  `films.scene_still` (keyframe moved by `motion_for` scene camera, zoompan on a 3x picture, silent) for scenes
+  with no finished clip, joins touching a still = "scene" dissolve; cached in clips/anh/. Turning it on
+  (`Studio._stills_film`) draws keyframes for scenes lacking clip + picture, then produces
 - `campaign.py` "Quảng cáo" view (web/campaign.js|css): brief (purpose, output image|video, refs tagged NV/SP/BC
   from tray uploads or library characters) -> `plan` (writer sees ref thumbs via `chat(images=)`, `fallback_plan`)
   -> `shot_prompt` (tags -> [图N] in role order + likeness locks) -> `render_image` (Studio pool, one per slot)
@@ -144,7 +148,9 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   `timeline` + `assemble` (pieces H.264+PCM .mov cached by content, concat, loudnorm); Studio `_remix_assemble`
   runs from `_work`; stored in output/dung-lai/<id>/project.json
 - `heal.py` self-healing: Muse refusals -> `soften` (writer rewrite keeping tokens, rule fallback), runner retries
-  softer; `Studio._revive` re-queues revivable failed clips (`REVIVE_ROUNDS`) before assembling
+  softer; `Studio._revive` re-queues revivable failed clips (`REVIVE_ROUNDS`) before assembling. A text-only reply
+  that is not a "no" (`heal.text_only`, `_DECLINE`) is first resent as written + `heal.INSIST` (runner `insisted`),
+  softening starts after that. `runner.duplicate_of`: a download byte-identical to another job's clip = re-render
 - Speed: `Studio.capacity()` (slots = healthy accounts x `Settings.jobs_per_account`), `_lane`/`_hold` give chat/image
   chores the account; `backend/boot_multi.py` (compose entrypoint) swaps muse2api's ACCOUNT_POOL for `MultiJobPool`
   (`MUSE2API_JOBS_PER_ACCOUNT` jobs per account; warm-up/account tests stay exclusive);
@@ -165,6 +171,26 @@ upstream clone (MIT) — do not edit it, adapt in `factory/` or `backend/compose
   (`handover_tail`), and `assemble` cuts the clip at that same frame for "seamless" joins, drops `PICKUP_FRAMES`
   of the next clip; `JOIN_SECONDS` seamless 0.083 / cut = one frame (hard cut; any xfade under one frame truncates the video) / scene 1.0; `runner.join_groups` passes chained
   joins to `join_clips(joins=)`; `films.episode_title` strips a doubled "Tập N:"
+
+- `brain.py` studio memory in output/nao/: `Runner(brain=)` notes every outcome (su-kien.jsonl, `category`),
+  `done(healed)` keeps the rewrite Muse accepted (sua.json) and `Runner._prompt` sends it first next time;
+  `hints()` (refused phrases need `MIN_REFUSED` distinct scenes, owner rules ghi-chu.md) goes into `writer._chat`
+  SYSTEM; BAI-HOC.md digest (time lost per cause); `backfill` learns muse2api data/tasks.json once.
+  `muse_skill`/`teach_prompt` + `Studio.teach_muse` write `workspace/custom-skills/xuong-phim/SKILL.md` on every
+  account's Muse VM via boot_multi route `POST /x/accounts/{aid}/chat` (`MuseClient.chat_on`)
+- `adstory.py` long video ads in "Quảng cáo" (output video): brief `length` in `LENGTHS` 10 s-3 min ->
+  `shots_for` clips, `beats` (hook first, cta last, `BEATS` -> framing), `product`/`product_kind` (`PRODUCT_KINDS`
+  physical vs service/app/course, `guess_kind`), `plan_lines` (continuity, hook_text, cta_text, one `line` +
+  `speaker` per clip, product name said aloud); `campaign.shot_prompt` adds `prompt_lines` (RIGID product,
+  `CLIP_RULES`), keeps product + place refs in every clip, product hero first for `PRODUCT_FIRST` beats;
+  `Studio._campaign_assemble` (batch `qc-`) -> `adstory.assemble` = hard cuts + burned subs + hook title + CTA card
+  -> quang-cao.mp4; faces checked via `likeness.save_cast` for library characters
+- `login.py` "Đăng nhập tài khoản Muse": one clean Chrome/Edge window per pasted email (`parse_emails` drops
+  password-like cells), stdlib CDP `Storage.getCookies` (httpOnly) + `/api/session` "assigned" check ->
+  `Studio._login_saver` (`import_cookies`, or `update_cookies` for a known label); web/brain.js
+- boot_multi.py also re-sets `__Host-` cookies by URL (Chromium drops them with a domain). Measured 2026-12:
+  64% of account time went to failed renders (15-min "no result" timeouts) -> MUSE2API_VIDEO_TIMEOUT 720
+  (slowest real success 554 s)
 
 ## Rules
 - Film batches never use `join_groups`; `Studio._produce` -> `films.produce_film`.

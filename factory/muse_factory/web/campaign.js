@@ -52,7 +52,10 @@ let openId = null;
 let characters = [];
 let uploadRole = "product";
 const form = { purpose: "san-pham", output: "image", seconds: 10, count: 6, text: "none", aspect: "1:1",
-               style: "chan-thuc", refs: [] };
+               style: "chan-thuc", refs: [], length: 30, product_kind: "" };
+const LENGTHS = [10, 20, 30, 40, 50, 60, 90, 120, 180];   // shown even before the server sends its list
+const fmtLeft = (sec) => sec < 50 ? "dưới 1 phút" : `khoảng ${Math.round(sec / 60)} phút`;
+const fmtLength = (s) => s < 60 ? `${s} giây` : s % 60 ? `${Math.floor(s / 60)} phút ${s % 60}s` : `${s / 60} phút`;
 const cards = new Map();      // shot key -> card element
 const dirty = new Set();      // shot keys edited since the last save
 let saveTimer = 0;
@@ -77,11 +80,23 @@ function renderForm() {
   }, svg(PURPOSE_ICONS[p.key] || PURPOSE_ICONS["san-pham"]), h("span", { text: p.label }))));
   setRadio($("#qc-output"), "output", form.output);
   const video = form.output === "video";
-  $("#qc-seconds").hidden = !video;
-  setRadio($("#qc-seconds"), "seconds", form.seconds);
+  $("#qc-length-row").hidden = !video;
+  $("#qc-length").replaceChildren(...(options.lengths || LENGTHS).map((s) => h("button", {
+    type: "button", role: "radio", "aria-checked": s === form.length, text: fmtLength(s),
+    onclick: () => { form.length = s; renderForm(); } })));
+  const clips = Math.max(1, Math.round(form.length / 9.5));
+  $("#qc-length-help").hidden = !video;
+  $("#qc-length-help").textContent = `${clips} cảnh 10 giây dựng song song rồi tự ghép thành một video: hook 3 giây đầu, `
+    + "sản phẩm xuất hiện sớm, nhân vật gọi đúng tên sản phẩm, phụ đề đọc được khi tắt tiếng, khung kết kêu gọi mua.";
+  $("#qc-count").closest(".qc-row").hidden = video;
+  $("#qc-voice").hidden = !video;
   $("#qc-count").value = form.count;
   $("#qc-count").textContent = form.count;
   $("#qc-count-label").textContent = video ? "Số video" : "Số ảnh";
+  const kinds = $("#qc-product-kind");
+  if (!kinds.options.length) kinds.replaceChildren(h("option", { value: "", text: "Loại: tự nhận từ tên" }),
+    ...(options.product_kinds || []).map((k) => h("option", { value: k.key, text: k.label })));
+  kinds.value = form.product_kind || "";
   $("#qc-text-row").hidden = video;
   setRadio($("#qc-text"), "text", form.text);
   const aspects = video ? options.video_aspects : options.image_aspects;
@@ -196,16 +211,19 @@ async function openCharacterPicker() {
 }
 
 function brief() {
-  return { ...form, idea: $("#qc-idea").value, brand: $("#qc-brand").value,
+  return { ...form, idea: $("#qc-idea").value, brand: $("#qc-brand").value, product: $("#qc-product").value,
+           product_kind: $("#qc-product-kind").value, voice: $("#qc-voice").value,
            refs: form.refs.map(({ tag, role, source, id, name, subject }) => ({ tag, role, source, id, name, subject })) };
 }
 
 function fillForm(c) {
   Object.assign(form, { purpose: c.purpose, output: c.output, seconds: c.seconds, count: c.count, text: c.text,
-                        aspect: c.aspect, style: c.style,
+                        aspect: c.aspect, style: c.style, length: c.length || 30, product_kind: c.product_kind || "",
                         refs: c.refs.map((r) => ({ ...r })) });
   $("#qc-idea").value = c.idea || "";
   $("#qc-brand").value = c.brand || "";
+  $("#qc-product").value = c.product || "";
+  $("#qc-voice").value = c.voice || "";
   renderForm();
 }
 
@@ -274,8 +292,11 @@ function renderBoard() {
   if (!head || head.dataset.id !== c.id) {
     cards.clear();
     head = h("header", { class: "qc-board-head", "data-id": c.id });
-    board.replaceChildren(head, h("div", { class: "qc-note", hidden: true }), h("div", { class: "qc-shots" }));
+    board.replaceChildren(head, h("div", { class: "qc-overall", hidden: true }), h("div", { class: "qc-note", hidden: true }),
+      h("div", { class: "qc-final", hidden: true }), h("div", { class: "qc-shots" }));
   }
+  renderOverall(board.querySelector(".qc-overall"), c, n);
+  renderFinal(board.querySelector(".qc-final"), c, n);
   const [aw, ah] = c.aspect.split(":").map(Number);
   board.querySelector(".qc-shots").className = `qc-shots ${aw < ah ? "portrait" : aw > ah ? "landscape" : ""}`.trim();
   const unit = video ? "video" : "ảnh";
@@ -284,13 +305,16 @@ function renderBoard() {
       h("h2", { text: c.title }),
       h("div", { class: "qc-pills" },
         h("span", { class: "qc-pill", text: purposeLabel(c.purpose) }),
-        h("span", { class: "qc-pill", text: video ? `Video ${c.aspect}, ${c.seconds} giây` : `Ảnh ${c.aspect}` }),
+        h("span", { class: "qc-pill", text: video ? (c.length ? `Quảng cáo ${fmtLength(c.length)}, ${c.aspect}`
+          : `Video ${c.aspect}, ${c.seconds} giây`) : `Ảnh ${c.aspect}` }),
         h("span", { class: "qc-pill", text: styleLabel(c.style) }),
-        ...(c.shots.length ? [h("span", { class: "qc-pill strong", text: `${n.done}/${c.shots.length} xong` + (busy ? `, ${busy} đang làm` : "") + (n.failed ? `, ${n.failed} lỗi` : "") })] : []))),
+        ...(c.shots.length ? [h("span", { class: "qc-pill strong", text: `${n.done}/${c.shots.length} xong` + (n.failed ? `, ${n.failed} lỗi` : "") })] : []))),
     h("div", { class: "qc-board-actions" },
-      h("button", { type: "button", class: "btn primary", disabled: !left || c.plan_status === "working" || !c.shots.length,
+      h("button", { type: "button", class: "btn primary", disabled: !left || left === busy || c.plan_status === "working" || !c.shots.length,
         onclick: () => render(null),
-        text: n.done && left ? `Tạo ${left} ${unit} còn lại` : left ? `${video ? "Dựng" : "Tạo"} ${c.shots.length} ${unit}` : `Đã xong ${c.shots.length} ${unit}` }),
+        text: left && left === busy ? "Đang dựng…" : c.length && video ? (n.done && left ? `Dựng ${left} cảnh còn lại` : left ? `Dựng quảng cáo (${c.shots.length} cảnh)`
+          : "Đã dựng đủ cảnh")
+          : n.done && left ? `Tạo ${left} ${unit} còn lại` : left ? `${video ? "Dựng" : "Tạo"} ${c.shots.length} ${unit}` : `Đã xong ${c.shots.length} ${unit}` }),
       h("button", { type: "button", class: "btn", onclick: addShot, disabled: c.plan_status === "working", text: "Thêm cảnh" }),
       h("button", { type: "button", class: "btn ghost", onclick: replan, disabled: c.plan_status === "working", text: "Lên lại kịch bản" }),
       h("button", { type: "button", class: "icon-btn danger", onclick: removeCampaign, title: "Xoá chiến dịch",
@@ -324,6 +348,95 @@ function renderBoard() {
   });
 }
 
+// ---------------- progress ----------------
+// Muse gives no percentage: progress = time spent / the measured median render time (capped below 100 until
+// the clip is really in). A one-second ticker moves the bars between two polls.
+function progressPct(elapsed, expect) {
+  const k = elapsed / Math.max(1, expect);
+  return k < 0.9 ? k * 100 : 90 + 8 * (1 - Math.exp(-(k - 0.9) * 3));   // slows down instead of stopping at 100
+}
+
+function progressBar(shot, c) {
+  if (shot.status === "queued") {
+    return h("div", { class: "qc-progress wait", role: "progressbar", "aria-label": "Đang chờ tài khoản" },
+      h("div", { class: "qc-track" }, h("i")), h("span", { text: "Chờ tài khoản Muse rảnh" }));
+  }
+  const bar = h("div", { class: "qc-progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100" },
+    h("div", { class: "qc-track" }, h("i")), h("span"));
+  stamp(bar, shot, c);
+  return bar;
+}
+
+function stamp(bar, shot, c) {
+  bar.dataset.elapsed = shot.elapsed ?? 0;
+  bar.dataset.expect = c.expect || (c.output === "video" ? 150 : 75);
+  bar.dataset.at = Date.now();
+  bar.dataset.verb = c.output === "video" ? "Muse đang dựng" : "Muse đang vẽ";
+  tickBar(bar);
+}
+
+function tickBar(bar) {
+  const elapsed = Number(bar.dataset.elapsed) + (Date.now() - Number(bar.dataset.at)) / 1000;
+  const expect = Number(bar.dataset.expect);
+  const pct = Math.round(progressPct(elapsed, expect));
+  bar.querySelector("i").style.width = `${pct}%`;
+  bar.setAttribute("aria-valuenow", String(pct));
+  const left = expect - elapsed;
+  bar.querySelector("span").textContent = `${bar.dataset.verb} · ${pct}% · ` + (left > 5 ? `còn ${fmtLeft(left)}` : "sắp xong");
+}
+
+setInterval(() => document.querySelectorAll(".qc-progress:not(.wait)").forEach(tickBar), 1000);
+
+// Whole campaign: one segment per shot + an honest time left (running ones + queued ones over the free slots).
+function renderOverall(box, c, n) {
+  const total = c.shots.length;
+  const busy = n.working + n.queued;
+  box.hidden = !total || !(busy || n.done || n.failed);
+  if (box.hidden) return;
+  const expect = c.expect || (c.output === "video" ? 150 : 75);
+  const running = c.shots.filter((s) => s.status === "working");
+  const runLeft = Math.max(0, ...running.map((s) => expect - (s.elapsed || 0)));
+  const waves = Math.ceil(n.queued / Math.max(1, c.slots || running.length || 1));
+  const eta = busy ? runLeft + waves * expect : 0;
+  box.replaceChildren(
+    h("div", { class: "qc-overall-bar", role: "img",
+      "aria-label": `${n.done} trên ${total} cảnh xong` },
+      ...c.shots.map((s) => {
+        const seg = h("i", { class: `seg-${s.status || "draft"}`, title: s.title });
+        if (s.status === "working") seg.style.setProperty("--fill", `${Math.round(progressPct(s.elapsed || 0, expect))}%`);
+        return seg;
+      })),
+    h("span", { class: "qc-overall-text", text: busy
+      ? `${n.done}/${total} cảnh xong · ${n.working} đang dựng${n.queued ? `, ${n.queued} chờ lượt` : ""} · còn ${fmtLeft(eta)}`
+      : `${n.done}/${total} cảnh xong` + (n.failed ? ` · ${n.failed} cảnh lỗi, bấm Thử lại trên cảnh đó` : "") }));
+}
+
+// The joined ad (long video ads): player + download, or what is happening / what went wrong.
+function renderFinal(box, c, n) {
+  const ad = c.output === "video" && c.length;
+  box.hidden = !ad || !(c.final_url || c.final_status || c.final_error || n.done);
+  if (box.hidden) return;
+  const sig = `${c.final_url}|${c.final_status}|${c.final_error}|${n.done}|${n.working + n.queued}`;
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  const busy = n.working + n.queued > 0;
+  const join = h("button", { type: "button", class: "btn", disabled: busy || !n.done || Boolean(c.final_status),
+    text: c.final_url ? "Ghép lại" : "Ghép các cảnh đã xong",
+    onclick: async () => { try { current = await api(`/api/campaigns/${c.id}/assemble`, {}); renderBoard(); }
+                           catch (e) { toast(e.message, true); } } });
+  const [aw, ah] = c.aspect.split(":").map(Number);
+  box.replaceChildren(
+    h("div", { class: "qc-final-head" },
+      h("strong", { text: `Quảng cáo hoàn chỉnh ${fmtLength(c.length)}` }),
+      h("span", { class: "qc-final-state", text: c.final_status || (busy ? "Tự ghép khi các cảnh dựng xong" : "") }),
+      c.final_url ? h("a", { class: "btn primary", href: c.final_url, download: "", text: "Tải về" }) : null, join),
+    c.final_status ? h("div", { class: "qc-progress wait" }, h("div", { class: "qc-track" }, h("i")),
+      h("span", { text: "Đang ghép, in phụ đề và nâng 1080p…" })) : null,
+    c.final_error ? h("p", { class: "qc-shot-error", text: c.final_error }) : null,
+    c.final_url ? h("video", { class: aw < ah ? "portrait" : "", src: c.final_url, controls: true, preload: "metadata",
+      playsinline: true }) : null);
+}
+
 // Picture first (framing badge + tools on it), then title, headline, references; the prompt folds away.
 function shotCard(shot) {
   const card = h("article", { class: "qc-shot", "data-key": shot.key },
@@ -338,6 +451,10 @@ function shotCard(shot) {
           onclick: () => removeShot(shot.key) }, svg(TOOL_ICONS.trash))),
       h("input", { class: "qc-headline", maxlength: "80", placeholder: "Tiêu đề in trên ảnh (sửa là in lại ngay)",
         "aria-label": "Tiêu đề in trên ảnh", oninput: edited }),
+      h("div", { class: "qc-line", hidden: true },
+        h("select", { class: "qc-speaker", "aria-label": "Ai nói", onchange: edited }),
+        h("input", { class: "qc-line-text", maxlength: "200", placeholder: "Lời thoại (để trống = không thoại)",
+          "aria-label": "Lời thoại", oninput: edited })),
       h("div", { class: "qc-tags" }),
       h("details", { class: "qc-more" },
         h("summary", {}, h("span")),
@@ -363,7 +480,7 @@ function updateCard(card, shot, i) {
   const video = c.output === "video";
   const badge = card.querySelector(".qc-badge");
   badge.querySelector("b").textContent = String(i + 1);
-  badge.querySelector("span").textContent = FRAME_LABELS[shot.frame] || `Cảnh ${i + 1}`;
+  badge.querySelector("span").textContent = (shot.beat && options.beats?.[shot.beat]) || FRAME_LABELS[shot.frame] || `Cảnh ${i + 1}`;
   const frame = card.querySelector(".qc-frame");
   const media = card.querySelector(".qc-media");
   frame.style.aspectRatio = ratio(c.aspect);
@@ -376,11 +493,14 @@ function updateCard(card, shot, i) {
     } else if (shot.url) {
       media.replaceChildren(h("a", { href: shot.url, target: "_blank", rel: "noopener", "aria-label": "Mở ảnh cỡ lớn" },
         h("img", { src: shot.url, alt: shot.title, loading: "lazy" })));
+    } else if (shot.status === "working" || shot.status === "queued") {
+      media.replaceChildren(progressBar(shot, c));
     } else {
-      const text = shot.status === "working" ? (video ? "Muse đang dựng…" : "Muse đang vẽ…") : STATUS_TEXT[shot.status] || "Chưa tạo";
-      media.replaceChildren(h("span", { class: "qc-frame-state" },
-        ...(shot.status === "working" || shot.status === "queued" ? [h("span", { class: "pulse" })] : []), text));
+      media.replaceChildren(h("span", { class: "qc-frame-state" }, STATUS_TEXT[shot.status] || "Chưa tạo"));
     }
+  } else if (shot.status === "working") {
+    const bar = media.querySelector(".qc-progress");
+    if (bar) stamp(bar, shot, c);    // fresh elapsed from the server at every poll
   }
   const editing = dirty.has(shot.key) || card.contains(document.activeElement);
   if (!editing) {
@@ -389,7 +509,15 @@ function updateCard(card, shot, i) {
     card.querySelector(".qc-more summary span").textContent = shot.prompt;
     card.querySelector(".qc-headline").value = shot.headline || "";
     card.dataset.refs = JSON.stringify(shot.refs || []);
+    const who = card.querySelector(".qc-speaker");
+    const people = c.refs.filter((r) => r.role === "character");
+    who.replaceChildren(h("option", { value: "", text: "Không thoại" }),
+      h("option", { value: options.narrator, text: "Giọng đọc" }),
+      ...people.map((r) => h("option", { value: r.tag, text: r.name || r.tag })));
+    who.value = shot.speaker || "";
+    card.querySelector(".qc-line-text").value = shot.line || "";
   }
+  card.querySelector(".qc-line").hidden = !(video && shot.beat);
   card.querySelector(".qc-headline").hidden = video || c.text !== "title";
   const chosen = new Set(JSON.parse(card.dataset.refs || "[]"));
   card.querySelector(".qc-tags").replaceChildren(...c.refs.map((r) => h("button", {
@@ -424,6 +552,8 @@ function collect() {
     prompt: card.querySelector(".qc-prompt").value,
     headline: card.querySelector(".qc-headline").value,
     refs: JSON.parse(card.dataset.refs || "[]"),
+    ...(card.querySelector(".qc-line").hidden ? {} : {
+      line: card.querySelector(".qc-line-text").value, speaker: card.querySelector(".qc-speaker").value }),
   }));
 }
 
@@ -503,10 +633,6 @@ function wire() {
   $("#qc-output").addEventListener("click", (e) => {
     const b = e.target.closest("[data-output]");
     if (b) { form.output = b.dataset.output; renderForm(); }
-  });
-  $("#qc-seconds").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-seconds]");
-    if (b) { form.seconds = Number(b.dataset.seconds); renderForm(); }
   });
   $("#qc-text").addEventListener("click", (e) => {
     const b = e.target.closest("[data-text]");

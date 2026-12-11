@@ -355,11 +355,12 @@
                   <button type="button" role="radio" data-output="image">Ảnh</button>
                   <button type="button" role="radio" data-output="video">Video</button>
                 </div>
-                <div class="seg" id="qc-seconds" role="radiogroup" aria-label="Thời lượng mỗi video" hidden>
-                  <button type="button" role="radio" data-seconds="5">5 giây</button>
-                  <button type="button" role="radio" data-seconds="10">10 giây</button>
-                </div>
               </div>
+              <div class="qc-row" id="qc-length-row" hidden>
+                <span class="qc-label">Độ dài</span>
+                <div class="seg qc-lengths" id="qc-length" role="radiogroup" aria-label="Độ dài quảng cáo"></div>
+              </div>
+              <p class="qc-help" id="qc-length-help" hidden></p>
             </fieldset>
 
             <fieldset class="qc-step">
@@ -371,9 +372,17 @@
 
             <fieldset class="qc-step">
               <legend><span class="qc-n">3</span>Ý tưởng</legend>
-              <textarea id="qc-idea" class="qc-input" rows="4" maxlength="3000"
+              <textarea id="qc-idea" class="qc-input" aria-label="Ý tưởng quảng cáo" rows="4" maxlength="3000"
                 placeholder="Ví dụ: Nồi inox 5 đáy giữ nhiệt lâu, hợp gia đình trẻ. Không khí bếp ấm cúng buổi tối, nhấn mạnh nấu nhanh và dễ rửa."></textarea>
-              <input id="qc-brand" class="qc-input" maxlength="80" placeholder="Tên thương hiệu (tuỳ chọn)">
+              <input id="qc-brand" class="qc-input" aria-label="Tên thương hiệu" maxlength="80" placeholder="Tên thương hiệu (tuỳ chọn)">
+              <div class="qc-product">
+                <label class="sr-only" for="qc-product">Tên sản phẩm hoặc dịch vụ</label>
+                <input id="qc-product" class="qc-input" maxlength="80" placeholder="Tên sản phẩm / dịch vụ (nhân vật sẽ gọi đúng tên này)">
+                <label class="sr-only" for="qc-product-kind">Loại sản phẩm</label>
+                <select id="qc-product-kind" class="qc-input"></select>
+              </div>
+              <input id="qc-voice" class="qc-input" maxlength="120" hidden
+                placeholder="Giọng đọc quảng cáo (tuỳ chọn), ví dụ: giọng nữ miền Nam ấm, thân thiện">
             </fieldset>
 
             <fieldset class="qc-step">
@@ -442,7 +451,47 @@
 
       <!-- Tài khoản -->
       <section class="view" id="view-tai-khoan" aria-labelledby="h-acc" hidden>
-        <article class="account claude-card" aria-labelledby="claude-name">
+        <div class="head-row">
+          <h1 id="h-acc" class="title">Tài khoản</h1>
+          <a class="link" href="http://127.0.0.1:18610/admin" target="_blank" rel="noopener">Quản trị nâng cao</a>
+        </div>
+        <p class="speed-line" id="speed-line" hidden></p>
+        <div class="account-alert" id="account-alert" role="status" hidden></div>
+        <div class="accounts" id="accounts"></div>
+
+        <section class="login-box" aria-labelledby="h-login">
+          <h2 id="h-login" class="sub">Đăng nhập tài khoản Muse</h2>
+          <p class="hint">Mỗi email mở một cửa sổ trình duyệt sạch, email được điền sẵn. Bạn chỉ nhập mã Muse gửi về hộp thư (hoặc chọn Google/Facebook). Studio tự lấy cookie và thêm tài khoản. Không cần và không lưu mật khẩu: dán kèm mật khẩu cũng bị bỏ qua.</p>
+          <form id="login-form" class="cookie-form">
+            <label class="sr-only" for="login-emails">Email tài khoản Muse, mỗi dòng một email</label>
+            <textarea id="login-emails" rows="3" spellcheck="false" placeholder="ten1@gmail.com&#10;ten2@gmail.com | Kênh bán hàng"></textarea>
+            <div class="row">
+              <button class="btn primary" type="submit">Mở cửa sổ đăng nhập</button>
+              <span class="hint">Để trống rồi bấm: mở một cửa sổ, tự đăng nhập kiểu gì cũng được.</span>
+            </div>
+          </form>
+          <p class="hint warn" id="login-no-browser" hidden>Không thấy Chrome hoặc Edge trên máy.</p>
+          <ul class="login-list" id="login-list" hidden></ul>
+        </section>
+
+        <details class="add" id="add-account">
+          <summary class="btn">Dán cookie thủ công</summary>
+          <ol class="steps">
+            <li>Đăng nhập <a href="https://muse.ai" target="_blank" rel="noopener">muse.ai</a> trên Chrome.</li>
+            <li>Bấm tiện ích Muse2API, chọn Đọc và nhập. Hoặc dán cookie vào ô dưới.</li>
+          </ol>
+          <form id="cookie-form" class="cookie-form">
+            <label class="sr-only" for="cookie">Cookie muse.ai</label>
+            <textarea id="cookie" rows="3" placeholder="hatch_sess=…; hatch_gw=…"></textarea>
+            <div class="row">
+              <label class="sr-only" for="acc-label">Tên gợi nhớ</label>
+              <input id="acc-label" placeholder="Tên gợi nhớ (tuỳ chọn)">
+              <button class="btn primary" type="submit">Thêm</button>
+            </div>
+          </form>
+        </details>
+
+        <article class="account claude-card claude-below" aria-labelledby="claude-name">
           <div class="account-head">
             <span class="avatar">C</span>
             <div style="min-width:0">
@@ -464,29 +513,17 @@
           </form>
         </article>
 
-        <div class="head-row">
-          <h1 id="h-acc" class="title">Tài khoản Muse</h1>
-          <a class="link" href="http://127.0.0.1:18610/admin" target="_blank" rel="noopener">Quản trị nâng cao</a>
-        </div>
-        <p class="speed-line" id="speed-line" hidden></p>
-        <div class="account-alert" id="account-alert" role="status" hidden></div>
-        <div class="accounts" id="accounts"></div>
-
-        <details class="add" id="add-account">
-          <summary class="btn">Thêm tài khoản</summary>
-          <ol class="steps">
-            <li>Đăng nhập <a href="https://muse.ai" target="_blank" rel="noopener">muse.ai</a> trên Chrome.</li>
-            <li>Bấm tiện ích Muse2API, chọn Đọc và nhập. Hoặc dán cookie vào ô dưới.</li>
-          </ol>
-          <form id="cookie-form" class="cookie-form">
-            <label class="sr-only" for="cookie">Cookie muse.ai</label>
-            <textarea id="cookie" rows="3" placeholder="hatch_sess=…; hatch_gw=…"></textarea>
-            <div class="row">
-              <label class="sr-only" for="acc-label">Tên gợi nhớ</label>
-              <input id="acc-label" placeholder="Tên gợi nhớ (tuỳ chọn)">
-              <button class="btn primary" type="submit">Thêm</button>
-            </div>
-          </form>
+        <details class="add brain" id="brain">
+          <summary class="btn">Bộ não của xưởng</summary>
+          <p class="hint">Xưởng ghi lại mọi lần dựng: Muse từ chối gì, bản viết lại nào được nhận, lỗi hình hay gặp, thời gian bị phí. Bài học tự đưa vào lời dặn cho biên kịch; mô tả từng bị từ chối lần sau gửi thẳng bản đã được nhận.</p>
+          <label class="sub" for="brain-notes">Quy tắc riêng của bạn (biên kịch và Muse đều theo)</label>
+          <textarea id="brain-notes" rows="4" placeholder="Ví dụ: Luôn quay dọc 9:16. Nhân vật chính luôn mặc áo dài trắng. Không cảnh hôn."></textarea>
+          <div class="row">
+            <button class="btn primary" type="button" id="brain-save">Lưu quy tắc</button>
+            <button class="btn" type="button" id="brain-teach" title="Ghi skill xuong-phim vào bộ nhớ Muse của từng tài khoản">Dạy Muse trên mọi tài khoản</button>
+          </div>
+          <ul class="login-list" id="teach-list" hidden></ul>
+          <pre class="brain-digest" id="brain-digest"></pre>
         </details>
       </section>
     </main>

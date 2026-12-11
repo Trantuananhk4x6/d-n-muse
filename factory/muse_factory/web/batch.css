@@ -22,7 +22,7 @@
 .tile-media .thumb.audio { color: var(--navy-ink); background: var(--navy); }
 .tile-media .thumb.audio svg { width: 34px; height: 34px; }
 .tile-media .kind { position: absolute; left: 6px; top: 6px; padding: 1px 7px; border-radius: 5px; background: #000000B3; color: #fff;
-                    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+                    font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tile-media .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-media:hover .thumb { box-shadow: 0 0 0 1px var(--ink-3); }
 .tile-media[aria-pressed="true"] .thumb { box-shadow: 0 0 0 3px var(--navy-line); }

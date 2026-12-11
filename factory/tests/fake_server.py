@@ -1,6 +1,8 @@
 """In-process fake of the muse2api video endpoints, scripted by keywords in the prompt.
 
   REFUSE  -> task fails with a model refusal (permanent)
+  TWIN    -> first try downloads task t1's file again (duplicate guard)
+  CHATTY  -> Muse answers with a question until the prompt carries heal.INSIST
   SHY     -> refused until the prompt was softened (carries the "lành mạnh" guard)
   FLAKY   -> first task fails with a timeout, next one succeeds
   QUOTA   -> first task fails with "out of quota", next one succeeds
@@ -72,7 +74,7 @@ class FakeMuse:
                 if self.path == "/readyz":
                     return self._send(200, {"status": "ready", "accounts": 1})
                 if self.path.startswith("/v1/media/"):
-                    return self._send(200, raw=MP4)
+                    return self._send(200, raw=MP4 + self.path.encode())   # one file per task
                 if not self._authed():
                     return
                 if self.path.startswith("/v1/videos/"):
@@ -105,6 +107,8 @@ class FakeMuse:
                     prompt = body["prompt"]
                     if "REFUSE" in prompt:
                         final = {"status": "failed", "error": "模型未生成媒体，仅返回文本: I can't make that"}
+                    elif "CHATTY" in prompt and "TẠO VIDEO NGAY" not in prompt and "lành mạnh" not in prompt:
+                        final = {"status": "failed", "error": "模型未生成媒体，仅返回文本: Bạn muốn video dài bao lâu?"}
                     elif "SHY" in prompt and "lành mạnh" not in prompt:
                         final = {"status": "failed", "error": "模型未生成媒体，仅返回文本: không làm được"}
                     elif fake._first("FLAKY", prompt):
@@ -114,7 +118,9 @@ class FakeMuse:
                     elif fake._first("QUOTA", prompt):
                         final = {"status": "failed", "error": "账号额度不足"}
                     else:
-                        final = {"status": "completed", "url": f"/v1/media/{tid}.mp4"}
+                        # TWIN: a busy account hands this task the first task's file
+                        twin = fake._first("TWIN", prompt)
+                        final = {"status": "completed", "url": f"/v1/media/{'t1' if twin else tid}.mp4"}
                     fake.tasks[tid] = {"id": tid, "status": "processing", "prompt": prompt,
                                        "polls": 0, "final": final}
                 return self._send(200, {"id": tid, "task_id": tid, "status": "queued"})

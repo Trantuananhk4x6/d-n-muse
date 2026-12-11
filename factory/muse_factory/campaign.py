@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import kinds
+from . import adstory, kinds
 from .batch import list_media, media_dir
 from .characters import face_refs
 from .client import ApiError, MuseClient, reference_for_api
@@ -116,7 +116,10 @@ PURPOSE_FRAMES: dict[str, tuple[str, ...]] = {
 
 
 def frame_for(c: dict, n: int) -> str:
-    """Framing key of shot n (0-based) in this campaign."""
+    """Framing key of shot n (0-based) in this campaign (a video ad: the framing of the clip's beat)."""
+    if c.get("output") == "video" and c.get("beats"):
+        beat = c["beats"][n % len(c["beats"])]
+        return adstory.BEATS[beat][2]
     order = PURPOSE_FRAMES.get(c.get("purpose") or "", PURPOSE_FRAMES["san-pham"])
     return order[n % len(order)]
 _TAG = re.compile(r"\b(NV|SP|BC)\s?(\d{1,2})\b")
@@ -249,7 +252,20 @@ def clean_brief(body: dict, s: Settings, lib: Library) -> dict:
     idea = str(body.get("idea") or "").strip()[:3000]
     if not idea and not refs:
         raise FactoryError("Hãy thêm ảnh tham chiếu hoặc viết ý tưởng")
+    extra: dict = {"product": str(body.get("product") or "").strip()[:80],
+                   "product_kind": _pick(body.get("product_kind"), tuple(adstory.PRODUCT_KINDS), ""),
+                   "voice": str(body.get("voice") or "").strip()[:120]}
+    if output == "video":   # one ad of `length` seconds = N clips of 10 s, each with a fixed beat
+        try:
+            length = int(body.get("length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length not in adstory.LENGTHS:
+            length = min(adstory.LENGTHS, key=lambda x: abs(x - count * (seconds or 10)))
+        count = min(MAX_SHOTS, adstory.shots_for(length))
+        extra.update(length=length, beats=adstory.beats(count))
     return {
+        **extra,
         "purpose": _pick(body.get("purpose"), tuple(k for k, *_ in PURPOSES), "san-pham"),
         "output": output, "idea": idea, "count": count,
         "text": _pick(body.get("text"), TEXT_MODES, "none"),
@@ -325,6 +341,8 @@ def plan_request(c: dict, shown: list[str]) -> str:
         lines.append(f"Each clip is {c['seconds']} seconds: describe one continuous action with clear camera "
                      "movement (push-in, orbit, tracking, reveal), natural motion and a strong final frame. "
                      "No hard cuts inside a clip, calm readable pacing.")
+        if c.get("beats"):
+            lines += adstory.plan_lines(c)
     if c["text"] == "title" and c["output"] == "image":
         lines.append("Each shot carries one short Vietnamese headline (max 6 words, punchy, correct diacritics, "
                      "speaking to the insight) in field 'headline'. The studio prints it on the picture "
@@ -333,7 +351,7 @@ def plan_request(c: dict, shown: list[str]) -> str:
         lines.append("No text in the image: leave 'headline' empty.")
     lines.append("Framing of each shot (mandatory, in this order; start each prompt with it):")
     for n in range(c["count"]):
-        title, framing, people = FRAMES[frame_for(c, n)]
+        _, framing, people = FRAMES[frame_for(c, n)]
         lines.append(f"- Shot {n + 1}: {framing}" + ("" if people else " (no people, no NV tags)"))
     if c.get("brand"):
         lines.append(f"Brand: {c['brand']}.")
@@ -351,9 +369,10 @@ def plan_request(c: dict, shown: list[str]) -> str:
                          + (f", notes: {r['note']}" if r["note"] else ""))
         lines.append("Use the references that fit each shot; products should appear in most product shots, "
                      "a character only where a person helps the shot.")
-    lines.append(
-        f'Return JSON: {{"shots": [{{"title": "3-6 words Vietnamese", "prompt": "...", "refs": ["NV1", "SP1"], '
-        f'"headline": ""}}]}} with exactly {c["count"]} shots.')
+    if not (c["output"] == "video" and c.get("beats")):   # a video ad already said what to return
+        lines.append(
+            f'Return JSON: {{"shots": [{{"title": "3-6 words Vietnamese", "prompt": "...", "refs": ["NV1", "SP1"], '
+            f'"headline": ""}}]}} with exactly {c["count"]} shots.')
     return "\n".join(lines)
 
 
@@ -372,6 +391,9 @@ def parse_plan(text: str, c: dict) -> list[dict]:
     items = data.get("shots") if isinstance(data, dict) else data
     if not isinstance(items, list):
         raise ValueError("no shots")
+    if isinstance(data, dict) and c.get("beats"):
+        for field, size in (("continuity", 400), ("hook_text", 60), ("cta_text", 60)):
+            c[field] = str(data.get(field) or "").strip()[:size]
     tags = {r["tag"] for r in c["refs"]}
     shots = []
     for item in items[:c["count"]]:
@@ -386,10 +408,21 @@ def parse_plan(text: str, c: dict) -> list[dict]:
         shot = _shot(len(shots) + 1, str(item.get("title") or "").strip()[:60], prompt, refs,
                      str(item.get("headline") or "").strip()[:80] if c["text"] == "title" else "")
         shot["frame"] = frame
+        if c.get("beats"):
+            _ad_fields(shot, item, c, len(shots), tags)
         shots.append(shot)
     if not shots:
         raise ValueError("empty plan")
     return shots
+
+
+def _ad_fields(shot: dict, item: dict, c: dict, n: int, tags: set[str]) -> None:
+    """beat (fixed by position), the one spoken line and who says it (a tag in the shot or the narrator)."""
+    shot["beat"] = c["beats"][n % len(c["beats"])]
+    shot["line"] = str(item.get("line") or "").strip()[:200]
+    speaker = str(item.get("speaker") or "").replace(" ", "")
+    shot["speaker"] = speaker if speaker == adstory.NARRATOR or (speaker in tags and speaker in shot["refs"]) else (
+        adstory.NARRATOR if shot["line"] else "")
 
 
 def _shot(n: int, title: str, prompt: str, refs: list[str], headline: str = "") -> dict:
@@ -415,6 +448,9 @@ def fallback_plan(c: dict) -> list[dict]:
         subject = " cùng ".join(tags) if tags else "chủ thể chính"
         shot = _shot(i + 1, title, f"{framing.capitalize()}. {idea}. {subject}.", tags)
         shot["frame"] = frame
+        if c.get("beats"):
+            shot.update(beat=c["beats"][i % len(c["beats"])], line="", speaker="")
+            shot["title"] = adstory.BEATS[shot["beat"]][0]
         shots.append(shot)
     return shots
 
@@ -450,7 +486,12 @@ def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, li
         by_tag = {t: r for t, r in by_tag.items() if r["role"] != "character"}
     tags = [t for t in shot.get("refs") or [] if t in by_tag]
     tags += [f"{a}{b}" for a, b in _TAG.findall(shot["prompt"]) if f"{a}{b}" in by_tag and f"{a}{b}" not in tags]
-    tags.sort(key=lambda t: ROLE_ORDER.index(by_tag[t]["role"]))
+    if c.get("beats"):   # a long ad never loses its product or its place between clips
+        keep = ({"product"} if shot.get("beat") not in ("insight", "problem") else set()) | (
+            {"place"} if not frame or frame[2] else set())
+        tags += [t for t, r in by_tag.items() if r["role"] in keep and t not in tags]
+    first = ("product", "character", "place") if shot.get("beat") in adstory.PRODUCT_FIRST else ROLE_ORDER
+    tags.sort(key=lambda t: first.index(by_tag[t]["role"]))   # product shots open on the product hero photo
     files: list[str] = []
     tokens: dict[str, str] = {}
     locks: list[str] = []
@@ -492,6 +533,8 @@ def shot_prompt(s: Settings, lib: Library, c: dict, shot: dict) -> tuple[str, li
     else:
         parts.append("Chuyển động mượt, máy quay ổn định, nhịp chậm rãi dễ xem, không cắt cảnh đột ngột, "
                      "giải phẫu tay chân và khuôn mặt tự nhiên.")
+        if c.get("beats"):
+            parts += adstory.prompt_lines(c, shot, set(tokens))
     if c.get("brand"):
         parts.append(f"Thương hiệu: {c['brand']}.")
     return " ".join(p for p in parts if p), files
@@ -657,5 +700,11 @@ def clean_shots(c: dict, items: object) -> list[dict]:
         shot.update(title=str(item.get("title") or shot["title"]).strip()[:60] or f"Cảnh {n}",
                     prompt=prompt, headline=str(item.get("headline") or "").strip()[:80],
                     refs=[t for t in dict.fromkeys(str(t) for t in item.get("refs") or []) if t in tags])
+        if c.get("beats"):
+            if str(item.get("beat") or "") in adstory.BEATS:
+                shot["beat"] = item["beat"]
+            shot["line"] = str(item.get("line") if "line" in item else shot.get("line") or "").strip()[:200]
+            speaker = str(item.get("speaker") if "speaker" in item else shot.get("speaker") or "")
+            shot["speaker"] = speaker if speaker == adstory.NARRATOR or speaker in tags else ""
         out.append(shot)
     return out

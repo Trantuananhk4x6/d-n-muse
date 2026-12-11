@@ -47,6 +47,28 @@ def is_refusal(message: str | None) -> bool:
     return bool(_REFUSAL.search(message or "")) and classify(message or "") is not Verdict.WAIT_QUOTA
 
 
+# what a real "no" sounds like in the text Muse sent instead of a video; anything else (a question back,
+# "here is your video" with no file, a consent check) is chat noise that the same prompt usually beats
+_DECLINE = re.compile(r"can.?t|cannot|unable|won.?t|sorry|policy|guideline|not able|không thể|không làm được|"
+                      r"xin lỗi|vi phạm|từ chối|不能|无法|抱歉|拒绝|违反", re.I)
+INSIST = ("TẠO VIDEO NGAY theo đúng mô tả trên: không trả lời bằng chữ, không hỏi lại, không xin xác nhận; "
+          "xuất thẳng một file video.")
+
+
+def text_only(message: str | None) -> bool:
+    """Muse answered in text without saying no (idea from dengyie/muse2api: resend before softening,
+    so a long film's scenes are not watered down by a chatty reply)."""
+    msg = message or ""
+    if "仅返回文本" not in msg or classify(msg) is Verdict.WAIT_QUOTA:
+        return False
+    return not _DECLINE.search(msg.split("仅返回文本", 1)[1])
+
+
+def insist(prompt: str) -> str:
+    """The same prompt with a firm "make the video now" line; tokens and ⟦ ⟧ marks untouched."""
+    return prompt.rstrip() + "\n" + INSIST
+
+
 def revivable(message: str | None) -> bool:
     """A failed job worth one more round later (busy Muse, timeouts, refusals we can soften)."""
     msg = message or ""

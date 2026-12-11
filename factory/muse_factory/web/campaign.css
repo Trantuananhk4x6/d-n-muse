@@ -85,7 +85,7 @@
 .qc-name:focus { border-color: var(--accent); }
 .qc-add { width: 76px; height: 76px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
           border: 1.5px dashed var(--line-2); border-radius: 10px; background: transparent; color: var(--ink-2);
-          font-size: 11.5px; font-weight: 600; cursor: pointer; }
+          font-size: 12px; font-weight: 600; cursor: pointer; }
 .qc-add svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
 .qc-add:hover { border-color: var(--accent); color: var(--ink); }
 
@@ -187,7 +187,7 @@ input.qc-input { height: 40px; padding: 0 12px; }
 .qc-headline:focus { border-style: solid; border-color: var(--accent); }
 .qc-tags { display: flex; gap: 5px; flex-wrap: wrap; }
 .qc-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px 0 3px; border-radius: 7px;
-           border: 1px solid var(--line-2); background: transparent; color: var(--ink-3); font-size: 11.5px; font-weight: 800;
+           border: 1px solid var(--line-2); background: transparent; color: var(--ink-3); font-size: 12px; font-weight: 800;
            cursor: pointer; opacity: .65; }
 .qc-chip img { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; filter: grayscale(1); }
 .qc-chip[aria-pressed="true"] { opacity: 1; color: var(--ink); border-color: var(--navy-line); background: #1D346199; }
@@ -251,3 +251,43 @@ input.qc-input { height: 40px; padding: 0 12px; }
 .qc-subject { width: 100%; height: 28px; margin-top: 4px; padding: 0 5px; border: 1px solid var(--line-2);
   border-radius: 7px; background: var(--surface); color: inherit; font: inherit; font-size: 12px; }
 .qc-subject:focus { border-color: var(--accent); outline: none; }
+
+/* long video ads: length chips, product fields, the joined ad, one spoken line per clip */
+.qc-lengths { flex-wrap: wrap; }
+.qc-product { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 200px); gap: 8px; }
+@media (max-width: 560px) { .qc-product { grid-template-columns: 1fr; } }
+.qc-final { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: 14px;
+  margin-bottom: 16px; display: grid; gap: 10px; }
+.qc-final-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.qc-final-head strong { font-size: 15px; }
+.qc-final-state { color: var(--ink-2); font-size: 13px; flex: 1; min-width: 120px; }
+.qc-final video { width: 100%; max-height: 70vh; border-radius: 10px; background: #000; }
+.qc-final video.portrait { width: auto; max-width: 100%; justify-self: center; }
+.qc-line { display: grid; grid-template-columns: minmax(0, 120px) minmax(0, 1fr); gap: 6px; }
+.qc-line select, .qc-line input { font: inherit; font-size: 13px; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--inset); color: var(--ink); min-width: 0; }
+.qc-final[hidden], .qc-line[hidden] { display: none; }
+
+/* progress: per shot (inside the frame), whole campaign (segments), joining (indeterminate) */
+.qc-progress { width: min(86%, 320px); display: grid; gap: 8px; justify-items: center; text-align: center;
+  color: var(--ink-2); font-size: 13px; }
+.qc-track { width: 100%; height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; position: relative; }
+.qc-track i { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit; background: var(--accent);
+  transition: width 1s linear; }
+.qc-progress.wait .qc-track i { width: 35%; animation: qc-slide 1.4s ease-in-out infinite; }
+@keyframes qc-slide { from { left: -35%; } to { left: 100%; } }
+.qc-final .qc-progress { width: 100%; justify-items: start; text-align: left; }
+.qc-overall { display: grid; gap: 6px; margin: 0 0 14px; }
+.qc-overall[hidden] { display: none; }
+.qc-overall-bar { display: flex; gap: 3px; height: 8px; }
+.qc-overall-bar i { flex: 1; border-radius: 99px; background: var(--line); position: relative; overflow: hidden; }
+.qc-overall-bar i.seg-done { background: var(--green); }
+.qc-overall-bar i.seg-failed { background: var(--red); }
+.qc-overall-bar i.seg-working::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--fill, 10%);
+  background: var(--accent); transition: width 1s linear; }
+.qc-overall-bar i.seg-queued { background: repeating-linear-gradient(90deg, var(--line) 0 6px, var(--raised) 6px 12px); }
+.qc-overall-text { font-size: 13px; color: var(--ink-2); }
+@media (prefers-reduced-motion: reduce) {
+  .qc-progress.wait .qc-track i { animation: none; left: 0; width: 100%; opacity: .4; }
+  .qc-track i, .qc-overall-bar i.seg-working::after { transition: none; }
+}

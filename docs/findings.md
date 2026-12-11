@@ -75,3 +75,5 @@ nay. Nên chặn thêm ảnh góc chưa có điểm.
 - Độ chênh khung quanh từng điểm nối trong bản ghép cuối (phần nghiệm thu của Giai đoạn 1).
 - Số lần nén có mất dữ liệu trong một lần ghép hiện tại.
 - Keyframe với mẫu đủ lớn (hiện chỉ 6 cảnh).
+
+> Các script `spikes/` nhắc ở trên đã xoá khỏi repo (2026-12-03); lấy lại bằng `git show a1c97cc:spikes/<tên file>`.

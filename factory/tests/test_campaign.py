@@ -245,7 +245,7 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual([sp.duration for sp in specs], [5, 5])
         self.assertEqual(specs[0].aspect, "9:16")
         self.assertIn("[图1]", specs[0].prompt)
-        self.assertEqual(len(specs[1].images), 1)
+        self.assertEqual(len(specs[1].images), 2)   # a video ad keeps its product in every clip
 
 
 class VisionContentTest(unittest.TestCase):

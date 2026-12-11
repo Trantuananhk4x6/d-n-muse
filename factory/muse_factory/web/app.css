@@ -9,7 +9,7 @@
   --line-2: #3A4055;
   --ink: #EDEFF5;
   --ink-2: #A6ACBE;
-  --ink-3: #747B92;
+  --ink-3: #8A91A8;   /* >= 4.5:1 on every surface (was #747B92, 4.0:1) */
   --accent: #F5B83D;
   --accent-hi: #FFC857;
   --accent-ink: #1E1606;
@@ -335,6 +335,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .cookie-form textarea:focus, .cookie-form input:focus { border-color: var(--accent); }
 .cookie-form .row { display: flex; gap: 10px; }
 .claude-card { margin-bottom: 28px; max-width: 760px; }
+.claude-card.claude-below { margin: 28px 0 16px; }
 .claude-card .hint { margin: 0; max-width: 70ch; }
 .claude-card .row { flex-wrap: wrap; }
 .claude-model { flex: 1 1 220px; height: 40px; border: 1px solid var(--line-2); border-radius: var(--r-ctl);
@@ -376,8 +377,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
           padding: 6px 8px; border-right: 0; border-top: 1px solid var(--line); background: #0E1016F2;
           backdrop-filter: blur(8px); }
   .brand, .health { display: none; }
-  .nav { flex-direction: row; width: 100%; justify-content: space-around; }
-  .nav a { flex-direction: column; gap: 2px; font-size: 11px; padding: 6px 8px; }
+  /* 10 sections never fit one phone row: scroll sideways, labels on one line, the current one kept in view */
+  .nav { flex-direction: row; width: 100%; justify-content: flex-start; gap: 2px; overflow-x: auto;
+         scroll-snap-type: x proximity; scrollbar-width: none;
+         mask-image: linear-gradient(90deg, #000 88%, transparent); }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav a { flex: none; min-width: 68px; flex-direction: column; gap: 3px; font-size: 12px; padding: 6px 8px;
+           white-space: nowrap; scroll-snap-align: start; }
+  .seg { flex-wrap: wrap; }
+  .seg button { white-space: nowrap; }
   .nav a[aria-current="page"]::before { display: none; }
   .main { padding: 28px 16px 110px; }
   .batch-row { grid-template-columns: 40px minmax(0, 1fr) auto; }
@@ -444,3 +452,28 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .account-alert ul { margin: 0; padding-left: 18px; }
 .account-alert b { color: var(--ink); font-weight: 600; }
 .health.warn .dot { background: var(--accent); }
+
+/* one-click login windows + studio memory (brain.js) */
+.login-box { margin-top: 28px; max-width: 720px; }
+.login-box .sub, .brain .sub { font-size: 16px; font-weight: 700; margin: 0 0 6px; display: block; }
+.login-box .row, .brain .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.hint.warn { color: var(--red); }
+.login-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 6px; max-width: 720px; }
+.login-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: 14px; }
+.login-row .login-state { font-weight: 600; color: var(--ink-2); }
+.login-row .login-msg { grid-column: 1 / -1; color: var(--ink-2); }
+.login-row.is-xong .login-state { color: var(--green); }
+.login-row.is-loi .login-state, .login-row.is-xem .login-state { color: var(--red); }
+.brain textarea { width: 100%; max-width: 720px; font: inherit; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--inset); color: var(--ink); margin-bottom: 10px; }
+.brain-digest { max-width: 900px; max-height: 420px; overflow: auto; white-space: pre-wrap; font-size: 13px;
+  background: var(--inset); color: var(--ink-2); border-radius: 10px; padding: 14px 16px; margin-top: 14px; }
+.brain-digest:empty { display: none; }
+
+/* per-account proxy (video is blocked by region for some accounts) */
+.proxy-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 10px; }
+.proxy-row .proxy-label { font-size: 13px; color: var(--ink-2); }
+.proxy-input { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--inset); color: var(--ink); min-width: 0; }
+.proxy-row.quiet .proxy-label, .proxy-row.quiet .proxy-input { opacity: .7; }

@@ -41,7 +41,7 @@ LEASE_MAX = float(os.environ.get("MUSE2API_LEASE_MAX_SECONDS", "1800"))
 # không khả dụng cho tài khoản này ở khu vực của bạn ... giới hạn cố định"). They still draw pictures and
 # chat, so they stay in the pool, but video jobs skip them. Learned from that answer, kept in data/.
 NO_VIDEO_FILE = os.environ.get("MUSE2API_NO_VIDEO_FILE", "/app/data/no_video_accounts.json")
-NO_VIDEO_TEXT = re.compile(r"không khả dụng cho tài khoản|không khả dụng ở khu vực|"
+NO_VIDEO_TEXT = re.compile(r"không khả dụng cho tài khoản|không khả dụng ở khu vực|国家/地区不可用|所在(?:的)?地区不可用|"
                            r"not available (?:for|in) (?:this|your) (?:account|region|country)|"
                            r"unavailable in your (?:region|country)", re.I)
 _job = threading.local()   # the kind ("video", "image", ...) of the job this thread is leasing for
@@ -188,6 +188,69 @@ def _with_kind(run):
             _job.kind = None
     return wrapped
 
+
+def _host_cookies(apply):
+    """Since 2026-10-27 muse.ai keeps part of the session in host-only `__Host-hatch_*` cookies. Chromium
+    rejects a `__Host-` cookie set with a domain, and upstream sets every cookie on (.)muse.ai, so those were
+    silently dropped (idea from siri2moon/moonreel). Set them again bound to the URL instead."""
+    def wrapped(self, page, cookies, expires=None):
+        apply(self, page, cookies, expires)
+        now = time.time()
+        for name, value in (cookies or {}).items():
+            if not (value and name.startswith("__Host-")):
+                continue
+            try:
+                exp = float((expires or {}).get(name) or 0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            try:
+                page.send("Network.setCookie", {"name": name, "value": value, "url": "https://muse.ai/",
+                                                "path": "/", "secure": True,
+                                                "expires": exp if exp > now + 3600 else now + 7 * 86400})
+            except Exception:  # noqa: BLE001 - one bad cookie must not stop the page from opening
+                pass
+    return wrapped
+
+
+from fastapi import Body, Depends, HTTPException  # noqa: E402
+
+
+@muse2api.app.post("/x/accounts/{aid}/chat")
+def chat_on_account(aid: str, payload: dict = Body(...), _=Depends(muse2api.auth)):
+    """One chat turn on a chosen account (upstream always rotates). The Studio uses it to teach every account's
+    Muse agent the factory's skill file, which lives on that account's own VM."""
+    acc = muse2api.store.get_account(aid)
+    if not acc or not acc.get("cookies"):
+        raise HTTPException(404, "account not found")
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(400, "empty prompt")
+    timeout = int(payload.get("timeout") or muse2api.CFG.chat_timeout)
+    text = "".join(muse2api.safe_chat_stream(acc["cookies"], prompt, acc.get("cookies_exp"), timeout, account_id=aid))
+    return {"account": aid, "text": text}
+
+
+@muse2api.app.get("/x/no-video")
+def no_video_accounts(_=Depends(muse2api.auth)):
+    """Accounts Meta refuses video for (learned from its answers); they still draw pictures and chat."""
+    return {"accounts": sorted(NO_VIDEO)}
+
+
+@muse2api.app.post("/x/accounts/{aid}/video-ok")
+def video_ok(aid: str, _=Depends(muse2api.auth)):
+    """Give an account video jobs again (e.g. it got a proxy in a country where Muse makes videos)."""
+    NO_VIDEO.discard(aid)
+    try:
+        with open(NO_VIDEO_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(NO_VIDEO), fh)
+    except OSError:
+        pass
+    return {"account": aid, "video": True}
+
+
+import engine as _engine  # noqa: E402
+
+_engine.MuseEngine._apply_cookies = _host_cookies(_engine.MuseEngine._apply_cookies)
 
 if PER_ACCOUNT > 1:
     muse2api.ACCOUNT_POOL = MultiJobPool(muse2api.store)

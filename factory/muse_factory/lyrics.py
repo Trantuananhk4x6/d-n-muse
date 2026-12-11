@@ -299,12 +299,8 @@ def lines_between(lines: list[dict], start: float, end: float) -> list[dict]:
 
 
 def text_of(sections: list[list[str]], score: dict) -> str:
-    """Lyrics as editable text: one paragraph per sung section, headed by its name."""
-    out = []
-    for i, lines in enumerate(sections):
-        if lines:
-            out.append("\n".join(lines))
-    return "\n\n".join(out)
+    """Lyrics as editable text: one paragraph per sung section."""
+    return "\n\n".join("\n".join(lines) for lines in sections if lines)
 
 
 def cues(lines: list[dict], origin: float = 0.0) -> list[tuple[float, float, str]]:

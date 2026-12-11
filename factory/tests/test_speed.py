@@ -57,6 +57,7 @@ class StudioSpeedTest(unittest.TestCase):
         self.settings = Settings(api_key="k", max_inflight=2, output_dir=root / "out", db_path=root / "out" / "f.db")
         self.studio = Studio(self.settings)
         self.studio.status = mock.Mock(spec=MuseClient)
+        self.studio.status.no_video.return_value = set()   # every account may make videos
         self.studio.status.accounts.return_value = {"stats": {"healthy": 3, "enabled": 4}}
         self.studio.status.ready.return_value = {"accounts": 2}
 
@@ -209,3 +210,16 @@ class StudioSpeedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoVideoCapacityTest(unittest.TestCase):
+    def test_accounts_without_video_take_no_video_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Studio(Settings(server="http://127.0.0.1:9", api_key="k", output_dir=Path(tmp) / "out",
+                                     db_path=Path(tmp) / "out" / "f.db", jobs_per_account=2))
+            studio.status = mock.Mock(spec=MuseClient)
+            studio.status.accounts.return_value = {"stats": {"healthy": 3}}
+            studio.status.no_video.return_value = {"A1"}
+            studio.guard = mock.Mock(wake=mock.Mock(return_value=[]))
+            studio._capacity = (0.0, 1)
+            self.assertEqual(studio.capacity(), 4)          # (3 healthy - 1 without video) x 2

@@ -189,6 +189,14 @@ class WriterTest(unittest.TestCase):
         with self.assertRaises(FactoryError):
             writer.extract_json("[1, 2]")
 
+    def test_extract_json_skips_a_cut_off_draft(self) -> None:
+        text = ('Nháp: {"title": "Nháp", "scenes": [{"shot": "a"}, {"shot": "b"\n'
+                'Bản cuối:\n{"title": "Cuối", "scenes": [{"shot": "a"}, {"shot": "b"}, {"shot": "c"}]}')
+        data = writer.extract_json(text)
+        self.assertEqual((data["title"], len(data["scenes"])), ("Cuối", 3))
+        with self.assertRaises(FactoryError):
+            writer.extract_json('{"title": "cụt", "scenes": [')
+
     def test_save_episodes_assigns_ids_and_counts(self) -> None:
         out = writer.save_episodes(self.lib, self.film["id"], [{"title": "T", "scenes": [{"shot": "a"}]}])
         self.assertEqual(out["episodes_planned"], 1)

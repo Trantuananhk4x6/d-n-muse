@@ -31,5 +31,19 @@ class HealTest(unittest.TestCase):
         self.assertFalse(revivable("没有可用账号"))
 
 
+
+
+class TextOnlyTest(unittest.TestCase):
+    def test_a_question_back_is_not_a_no(self) -> None:
+        from muse_factory.heal import insist, text_only
+        self.assertTrue(text_only("模型未生成媒体，仅返回文本: Bạn muốn video dài bao lâu?"))
+        self.assertTrue(text_only("模型未生成媒体，仅返回文本: Người trong ảnh đã đồng ý cho dùng hình chưa?"))
+        self.assertFalse(text_only("模型未生成媒体，仅返回文本: I can't make that"))
+        self.assertFalse(text_only("模型未生成媒体，仅返回文本: Xin lỗi, nội dung này vi phạm chính sách"))
+        self.assertFalse(text_only("任务异常: 等待生成超时"))
+        self.assertFalse(text_only(None))
+        self.assertEqual(insist("⟦m⟧ cảnh [图1]").split("\n")[0], "⟦m⟧ cảnh [图1]")
+
+
 if __name__ == "__main__":
     unittest.main()

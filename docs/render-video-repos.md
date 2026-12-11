@@ -194,3 +194,4 @@ dùng `drawtext` khá thô.
 2. **Có GPU local không?** Có thì thêm nhánh Wan 2.2/Hunyuan chạy local (miễn phí lượt, chất lượng cao hơn
    Muse 10 s/720p). Không thì chỉ đi đường API (Kling/Seedance).
 3. **Ngân sách API/tháng** — quyết định tỉ lệ cảnh "đinh" dùng model đắt.
+> Các script `spikes/` nhắc ở trên đã xoá khỏi repo (2026-12-03); lấy lại bằng `git show a1c97cc:spikes/<tên file>`.

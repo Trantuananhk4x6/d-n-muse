@@ -43,6 +43,11 @@ BEATS = ["hook", "insight", "problem", "solution", "proof", "benefit", "cta"]
 
 AD_RULES = """Quy tắc quảng cáo hiệu quả (bắt buộc):
 - HOOK trong 3 giây đầu: hình ảnh hoặc câu nói khiến người lướt phải dừng lại. Không mở đầu bằng logo hay chào hỏi.
+  Người xem rơi rất nhanh (còn ~50% ở giây 2, ~20% ở giây 3), nên giây đầu phải có chuyển động/hình lạ ngay.
+- Hook phải HIỂU ĐƯỢC KHI TẮT TIẾNG: điều gây tò mò nằm trong hình (hành động, vật thể, biểu cảm), không chỉ trong lời.
+- Hook gọi đúng người mua (thấy ngay "cái này dành cho mình"), và lời hứa ở hook khớp đúng thứ được bán ở cuối.
+- Sản phẩm/thương hiệu lộ diện sớm (trong 1/3 đầu video); để tới cuối mới thấy thì người xem không nhớ là của ai.
+- Các phiên bản phải khác nhau bằng HÌNH ẢNH mở đầu (bối cảnh, hành động, khung hình), không chỉ đổi câu chữ.
 - INSIGHT: một sự thật thầm kín của khách hàng (điều họ cảm thấy nhưng ít khi nói ra), chạm cảm xúc,
   xuất hiện TRƯỚC khi nói về sản phẩm.
 - Sản phẩm xuất hiện như lời giải tự nhiên, không bán hàng lộ liễu. Cho thấy bằng hình ảnh (show, don't tell).

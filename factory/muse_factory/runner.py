@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import re
 import threading
 import time
@@ -11,10 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .brain import Brain
 from .client import ApiError, MuseClient, reference_for_api
 from .config import Settings
 from .errors import FactoryError, Verdict, classify, is_busy
-from .heal import is_refusal, soften
+from .heal import insist, is_refusal, soften, text_only
 from .media import VideoInfo, join_clips, last_frame, probe, tail_clip
 from .store import DONE, PENDING, RUNNING, JobRow, Store
 
@@ -74,6 +76,33 @@ def batch_dir(settings: Settings, batch: str) -> Path:
     return settings.output_dir / batch
 
 
+def _digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def duplicate_of(clip: Path, job: str) -> str | None:
+    """The job whose clip in the same folder is byte-identical to this download, else None.
+    Several jobs share one Muse account (MultiJobPool), and a busy account can hand the same file
+    to two tasks (idea from xt-studio's md5 guard). Only same-size files are hashed; the job's own
+    files (<job>.raw.mp4 etc.) never count."""
+    try:
+        size = clip.stat().st_size
+    except OSError:
+        return None
+    mine = None
+    for other in clip.parent.glob("*.mp4"):
+        if other == clip or other.name.startswith(f"{job}.") or other.stat().st_size != size:
+            continue
+        mine = mine or _digest(clip)
+        if _digest(other) == mine:
+            return other.name.split(".", 1)[0]
+    return None
+
+
 class Runner:
     def __init__(self, settings: Settings, client: MuseClient, store: Store, batch: str,
                  refs_dir: Path, log: Log = print,
@@ -84,8 +113,10 @@ class Runner:
                  should_stop: Callable[[], bool] = lambda: False,
                  hold: Callable[[], bool] = lambda: False,
                  chain_ok: Callable[[Path], bool] = lambda clip: True,
-                 quota_wait: Callable[[str], float] | None = None):
+                 quota_wait: Callable[[str], float] | None = None,
+                 brain: Brain | None = None):
         self.s = settings
+        self.brain = brain  # remembers outcomes; sends a rewrite Muse accepted before straight away
         # out of quota -> seconds to wait; Studio parks only the empty account and retries soon
         self.quota_wait = quota_wait or (lambda _message: settings.quota_wait)
         self.chain_ok = chain_ok  # False for a clip whose faces drifted: don't hand its last frame on
@@ -103,6 +134,8 @@ class Runner:
         self.clips_dir = batch_dir(settings, batch) / "clips"
         self.inflight: dict[str, JobRow] = {}
         self.softened: dict[tuple[str, str, int], str] = {}   # refused prompts rewritten, per level
+        self.insisted: set[str] = set()   # jobs whose text-only reply got the same prompt + heal.INSIST once
+        self.sent: dict[str, str] = {}   # job -> prompt actually sent last (may be a rewrite)
         self.pause_until = 0.0
         self.fatal: str | None = None
 
@@ -187,6 +220,7 @@ class Runner:
                 except FactoryError as exc:
                     self.log(f"… {row.job_id}: không cắt được đuôi cảnh trước, chỉ nối khung cuối ({exc})")
             payload["prompt"] = continuity_prompt(prompt, has_frame, has_tail)
+            self.sent[row.job_id] = prompt
             if refs:
                 payload["images"] = [reference_for_api(p, self.refs_dir) for p in refs[:10]]  # muse2api: max 10 references
         except (OSError, ValueError, FactoryError) as exc:
@@ -203,13 +237,21 @@ class Runner:
         self.log(f"→ {row.job_id}: đã gửi (lần {attempt}) — {row.spec.prompt[:60]}")
 
     def _prompt(self, row: JobRow) -> str:
-        """The spec prompt, or a softened rewrite when Muse refused the last try (gentler each time)."""
+        """The spec prompt, or a softened rewrite when Muse refused the last try (gentler each time).
+        A prompt Muse refused in an earlier run goes out as the rewrite it finally accepted then."""
         if not is_refusal(row.error):
-            return row.spec.prompt
-        key = (row.job_id, row.spec.prompt, row.attempts)   # cached so resends after network errors reuse it
+            fix = self._recall(row.spec.prompt)
+            if fix and not row.attempts:
+                self.log(f"✎ {row.job_id}: bộ não nhớ Muse từng từ chối mô tả này, gửi luôn bản viết lại đã được nhận")
+            return fix or row.spec.prompt
+        if text_only(row.error) and (row.job_id not in self.insisted or row.attempts <= 1):
+            self.insisted.add(row.job_id)   # a chatty reply, not a "no": same prompt, told to just make it
+            return insist(row.spec.prompt)
+        level = max(1, row.attempts - (1 if row.job_id in self.insisted else 0))
+        key = (row.job_id, row.spec.prompt, level)   # cached so resends after network errors reuse it
         if key not in self.softened:
             chat = getattr(self.client, "chat", None)
-            self.softened[key] = soften(row.spec.prompt, max(1, row.attempts), chat)
+            self.softened[key] = soften(row.spec.prompt, level, chat)
         return self.softened[key]
 
     def _poll(self, row: JobRow) -> None:
@@ -258,6 +300,8 @@ class Runner:
             self._on_error(row, str(exc), row.attempts)
             return
         try:
+            if twin := duplicate_of(dest, row.job_id):
+                raise ValueError(f"trùng hệt file của {twin} (Muse trả nhầm video của cảnh khác)")
             info = self.verify(dest)
             if info.seconds < self.s.min_video_seconds:
                 raise ValueError(f"video chỉ dài {info.seconds:.1f}s")
@@ -266,12 +310,15 @@ class Runner:
             self._on_error(row, f"video tải về hỏng: {exc}", row.attempts)
             return
         self.store.mark_done(self.batch, row.job_id, str(dest), info.seconds)
+        self._remember("done", row)
         self._drop(row.job_id)
         self.log(f"✓ {row.job_id}: {info.seconds:.1f}s {info.width}x{info.height} → {dest.name}")
 
     # ---- errors ------------------------------------------------------------
     def _on_error(self, row: JobRow, message: str, attempt: int,
                   count: bool = True, server_down: bool = False) -> None:
+        if row.job_id in self.inflight:   # a render that ran on Muse and failed: account time lost
+            self._remember("fail", row, message)
         self._drop(row.job_id)
         now = self.clock()
         kept = attempt - 1  # attempt count that does NOT charge this try
@@ -295,7 +342,9 @@ class Runner:
         elif verdict is Verdict.REJECTED and is_refusal(message) and attempt < self.s.max_attempts:
             # Muse refused the content: the next try sends a softened prompt (see _prompt)
             self.store.mark_retry(self.batch, row.job_id, message, now, attempts=attempt)
-            self.log(f"✎ {row.job_id}: Muse từ chối nội dung, viết lại mô tả nhẹ hơn rồi gửi lại")
+            self.log(f"↻ {row.job_id}: Muse trả lời bằng chữ thay vì video, gửi lại đúng mô tả kèm lệnh tạo ngay"
+                     if text_only(message) and row.job_id not in self.insisted else
+                     f"✎ {row.job_id}: Muse từ chối nội dung, viết lại mô tả nhẹ hơn rồi gửi lại")
         elif verdict is Verdict.REJECTED:
             self._fail(row, message)
         elif not count:
@@ -307,6 +356,26 @@ class Runner:
             delay = min(self.s.retry_base_delay * 2 ** (attempt - 1), MAX_BACKOFF)
             self.store.mark_retry(self.batch, row.job_id, message, now + delay, attempts=attempt)
             self.log(f"↻ {row.job_id}: lỗi tạm, thử lại sau {int(delay)}s — {message}")
+
+    # ---- memory ------------------------------------------------------------
+    def _recall(self, prompt: str) -> str | None:
+        try:
+            return self.brain.fix_for(prompt) if self.brain else None
+        except OSError:
+            return None
+
+    def _remember(self, kind: str, row: JobRow, why: str = "") -> None:
+        if not self.brain:
+            return
+        seconds = self.clock() - row.submitted_at if row.submitted_at else 0.0
+        sent = self.sent.get(row.job_id, row.spec.prompt)
+        try:
+            if kind == "done":
+                self.brain.done(row.spec.prompt, sent, seconds, healed=sent != row.spec.prompt)
+            else:
+                self.brain.note("fail", row.spec.prompt, seconds=seconds, why=why, sent=sent)
+        except OSError as exc:   # memory is a bonus: never stop a render for it
+            self.log(f"… không ghi được bộ não: {exc}")
 
     def _drop(self, job_id: str) -> None:
         if self.inflight.pop(job_id, None) is not None:

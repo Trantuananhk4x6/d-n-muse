@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from muse_factory import heal
+from muse_factory.brain import Brain
 from muse_factory.client import MuseClient
 from muse_factory.config import Settings
 from muse_factory.jobs import JobSpec
@@ -51,12 +53,13 @@ class RunnerTest(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def run_batch(self, fake: FakeMuse, specs: list[JobSpec], **settings: object):
+    def run_batch(self, fake: FakeMuse, specs: list[JobSpec], batch: str = "b", brain: Brain | None = None,
+                  **settings: object):
         s = replace(self.settings, server=fake.url, **settings)
-        self.store.sync("b", specs)
-        runner = Runner(s, MuseClient(s.server, s.api_key), self.store, "b",
+        self.store.sync(batch, specs)
+        runner = Runner(s, MuseClient(s.server, s.api_key), self.store, batch,
                         refs_dir=Path(self.tmp.name), log=self.logs.append, verify=ok_video,
-                        clock=self.time.clock, sleep=self.time.sleep)
+                        clock=self.time.clock, sleep=self.time.sleep, brain=brain)
         return runner.run()
 
     def test_mixed_batch_ends_with_right_states(self) -> None:
@@ -156,6 +159,54 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("[音频1]", prompts[1])
         self.assertEqual(self.store.rows("b")[0].attempts, 2)
         self.assertTrue(any("viết lại mô tả" in line for line in self.logs))
+
+    def test_rewrite_muse_accepted_is_sent_first_next_time(self) -> None:
+        brain = Brain(Path(self.tmp.name) / "nao")
+        prompt = "SHY Vũ Lâm ôm chặt Hữu Tiến [图1]"
+        with FakeMuse() as fake:
+            self.run_batch(fake, [spec("s", prompt)], brain=brain)
+            self.run_batch(fake, [spec("s", prompt)], batch="again", brain=brain)
+            prompts = [c["prompt"] for c in fake.created]
+        self.assertEqual(len(prompts), 3)                 # refused + softened, then the remembered rewrite only
+        self.assertEqual(prompts[2], prompts[1])
+        self.assertEqual(self.store.rows("again")[0].status, "done")
+        self.assertEqual(self.store.rows("again")[0].attempts, 1)
+        self.assertTrue(any("bộ não nhớ" in line for line in self.logs))
+        kinds = [r["k"] for r in brain.rows()]
+        self.assertEqual(kinds, ["fail", "done", "done"])
+        self.assertEqual(brain.rows()[0]["cat"], "refusal")
+
+    def test_chatty_text_reply_is_resent_unsoftened_first(self) -> None:
+        specs = [spec("c", "CHATTY Vũ Lâm ôm chặt Hữu Tiến [图1]")]
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, specs)
+            prompts = [c["prompt"] for c in fake.created]
+        self.assertEqual(out.counts["done"], 1)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].startswith(prompts[0]))          # same scene, nothing watered down
+        self.assertIn("TẠO VIDEO NGAY", prompts[1])
+        self.assertNotIn("lành mạnh", prompts[1])
+        self.assertTrue(any("gửi lại đúng mô tả" in line for line in self.logs))
+
+    def test_chatty_then_shy_softens_from_level_one(self) -> None:
+        specs = [spec("c", "CHATTY SHY cảnh [图1]")]
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, specs)
+            prompts = [c["prompt"] for c in fake.created]
+        self.assertEqual(out.counts["done"], 1)
+        self.assertEqual(len(prompts), 3)                           # as written, insisted, softened
+        self.assertIn(heal.GUARDS[0], prompts[2])
+
+    def test_a_file_already_saved_for_another_scene_is_rendered_again(self) -> None:
+        specs = [spec("a", "a cat"), spec("b", "TWIN a dog")]
+        with FakeMuse() as fake:
+            out = self.run_batch(fake, specs, max_inflight=1)
+        self.assertEqual(out.counts["done"], 2)
+        clips = Path(self.tmp.name)
+        a, b = (next(clips.rglob(f"{j}.mp4")).read_bytes() for j in "ab")
+        self.assertNotEqual(a, b)
+        self.assertTrue(any("trùng hệt file của a" in line for line in self.logs))
+        self.assertEqual(self.store.rows("b")[1].attempts, 2)
 
     def test_broken_input_is_not_softened(self) -> None:
         self.store.sync("b", [spec("x", "a cat")])

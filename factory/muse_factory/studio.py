@@ -43,10 +43,10 @@ from .characters import (ANGLES, add_photos, analyze_character, audio_count, cas
                          voice_from_clip, voice_lock)
 from . import camera, identity, kinds, publish
 from .faces import LOOSE
-from . import faceswap, likeness, qc
+from . import adstory, brain as brainlib, faceswap, likeness, login as loginlib, qc
 from .ads import write_ads
 from .films import (CLIP_SECONDS, FULL_FILM, MAX_LONG_SECONDS, POST_DEFAULTS, Library, add_take, base_job,
-                    chosen_clip, clear_keyframe, ensure_takes, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
+                    chosen_clip, clear_keyframe, ensure_takes, keyframe_path, drop_take, ensure_scene_ids, find_scene, keyframe_todo, long_parts, long_specs,
                     make_keyframes, new_film, voice_pilots, capture_voice, photo_keyframe, pick_take, plan_beats, produce_film, scene_specs, film_plan,
                     style_text, FREE_RENDERS_PER_WEEK, MAX_EPISODES, MAX_SCENES, MB_PER_SCENE, SCENE_SECONDS)
 from .media import LOOKS, TRANSITIONS, probe
@@ -147,6 +147,55 @@ class Studio:
                                 lambda a, now: account_health(a, now), settings.quota_wait)
         self.client.writer = self.slow.writer = self.claude
         self.revived: dict[tuple[str, str], int] = {}   # (batch, job) -> automatic re-render rounds
+        # memory of every render: lessons go to the script writer, accepted rewrites are reused at once
+        self.brain = brainlib.ACTIVE = brainlib.Brain(settings.output_dir / brainlib.FOLDER)
+        self.logins: dict[str, loginlib.Login] = {}   # open "Đăng nhập Muse" browser windows
+        self.teaching: dict[str, dict] = {}   # account id -> {label, state cho|dang|xong|xem|loi, note}
+        if settings.output_dir.resolve().is_relative_to(PROJECT_ROOT):   # the real studio, not a test sandbox
+            threading.Thread(target=self._learn_history, daemon=True).start()
+
+    def _learn_history(self) -> None:
+        """Learn once from muse2api's own task history (refusals, timeouts) and write BAI-HOC.md."""
+        try:
+            added = self.brain.backfill(PROJECT_ROOT / "backend" / "data" / "tasks.json")
+            if added or not self.brain.digest_path.is_file():
+                self.brain.write_digest()
+        except OSError as exc:
+            print(f"[brain] {exc}")
+
+    def brain_view(self) -> dict:
+        self.brain.write_digest()
+        info = self.brain.lessons()
+        return {"digest": self.brain.digest_path.read_text(encoding="utf-8"), "notes": self.brain.notes(),
+                "hints": self.brain.hints(), "done": info["done"], "lost": info["lost"], "teach": self.teaching,
+                "risky": [w for w, _r, _a in info["risky"][:20]]}
+
+    def save_brain(self, body: dict) -> dict:
+        self.brain.save_notes(str(body.get("notes") or "")[:4000])
+        return self.brain_view()
+
+    def teach_muse(self) -> dict:
+        """Write the factory skill (core rules + lessons) onto every enabled account's Muse VM, one by one."""
+        if (t := self.chores.get("teach")) and t.is_alive():
+            return {"teach": self.teaching}
+        accounts = [a for a in (self.client.accounts().get("accounts") or []) if a.get("enabled", True)]
+        if not accounts:
+            raise FactoryError("Chưa có tài khoản Muse nào đang bật")
+        prompt = brainlib.teach_prompt(brainlib.muse_skill(self.brain.hints()))
+        self.teaching = {a["id"]: {"label": a.get("label") or a["id"], "state": "cho", "note": ""} for a in accounts}
+
+        def run() -> None:
+            for aid, row in self.teaching.items():
+                row["state"] = "dang"
+                try:
+                    reply = self.slow.chat_on(aid, prompt, timeout=240)
+                    ok = "ĐÃ LƯU" in reply.upper() or "DA LUU" in reply.upper()
+                    row["state"], row["note"] = ("xong", "") if ok else ("xem", reply[:200])
+                except (ApiError, OSError) as exc:
+                    row["state"], row["note"] = "loi", vi_reason(str(exc))
+        self.chores["teach"] = threading.Thread(target=run, daemon=True, name="teach")
+        self.chores["teach"].start()
+        return {"teach": self.teaching}
 
     MUSE_CHORES = ("script", "identity", "keyframes", "angles", "publish", "long", "music", "beat")
     TEXT_CHORES = ("script", "publish", "long", "music", "beat")   # Claude writes these when it has a key: no Muse lane
@@ -167,6 +216,7 @@ class Studio:
                 count = int(stats.get("healthy") or stats.get("enabled") or 0) or int(self.status.ready().get("accounts") or 0)
             except (ApiError, ValueError, TypeError):
                 count = 0
+            count = max(0, count - len(self._no_video()))   # accounts Meta refuses video for take no video slot
             cached = max(1, min(16, count * max(1, self.s.jobs_per_account) or cached))
             self._capacity = (time.time(), cached)
             self.slots.limit = cached
@@ -445,7 +495,7 @@ class Studio:
                 out = Runner(self.s, self.client, store, batch, refs_dir, log=say, verify=self.verify,
                              sleep=stop.wait, slots=self.slots, should_stop=stop.is_set, hold=self._hold,
                              chain_ok=lambda clip: not (likeness.weak_clip(clip) or qc.flawed_clip(clip)),
-                             quota_wait=self._quota_wait).run()
+                             quota_wait=self._quota_wait, brain=self.brain).run()
                 write_report(self.s, store, batch)
                 if out.interrupted or out.fatal:
                     break
@@ -455,6 +505,8 @@ class Studio:
                     self._produce(batch, say)
                 elif batch.startswith("dl-"):
                     self._remix_assemble(batch.removeprefix("dl-"), store, say)
+                elif batch.startswith("qc-"):
+                    self._campaign_assemble(batch.removeprefix("qc-"), store, say)
                 elif batch.startswith(BEAT_PREFIXES):
                     self._produce_beat(batch, say)
                 else:
@@ -1062,11 +1114,16 @@ class Studio:
             say(f"✗ Ghép lỗi: {exc}")
 
     # ---- ad studio ("Quảng cáo") ----------------------------------------------
+    CAMP_VIDEO_SECONDS = 150   # progress estimate before any real render was measured
+    CAMP_IMAGE_SECONDS = 75
     def campaign_options(self) -> dict:
         return {"purposes": [{"key": k, "label": label} for k, label, _ in camp.PURPOSES],
                 "styles": [{"key": k, "label": v[0]} for k, v in camp.STYLES.items()],
                 "image_aspects": list(camp.IMAGE_ASPECTS), "video_aspects": list(camp.VIDEO_ASPECTS),
-                "max_shots": camp.MAX_SHOTS, "writer": "claude" if self.claude.ready() else "muse"}
+                "max_shots": camp.MAX_SHOTS, "writer": "claude" if self.claude.ready() else "muse",
+                "lengths": list(adstory.LENGTHS),
+                "product_kinds": [{"key": k, "label": v[0]} for k, v in adstory.PRODUCT_KINDS.items()],
+                "beats": {k: v[0] for k, v in adstory.BEATS.items()}, "narrator": adstory.NARRATOR}
 
     def campaigns(self) -> dict:
         items = []
@@ -1099,11 +1156,16 @@ class Studio:
         video = c.get("output") == "video"
         jobs: dict[str, tuple[str, str | None]] = {}
         errors: dict[str, str] = {}
+        started: dict[str, float] = {}
+        now = time.time()
+        expect = self.CAMP_IMAGE_SECONDS
         if video:
             store = Store(self.s.db_path)
             try:
                 jobs = store.status_map(camp.batch_name(cid))
                 errors = {r.job_id: r.error or "" for r in store.rows(camp.batch_name(cid), FAILED)}
+                started = {r.job_id: r.submitted_at for r in store.rows(camp.batch_name(cid), "running") if r.submitted_at}
+                expect = store.render_seconds() or self.CAMP_VIDEO_SECONDS   # measured median of real renders
             finally:
                 store.close()
         shots = []
@@ -1117,8 +1179,18 @@ class Studio:
             else:
                 view["url"] = None if video else self._camp_url(c, sh)
                 view["error"] = vi_reason(sh["error"]) if sh.get("error") else None
+            begun = started.get(sh["key"]) if video else sh.get("started")
+            if view.get("status") == "working" and begun:
+                view["elapsed"] = round(max(0.0, now - begun), 1)   # the page turns it into a progress bar
             shots.append(view)
         drawing = self.chores.get(f"campimg-{cid}")
+        final = adstory.final_path(camp.folder(self.s, cid))
+        if final.is_file():
+            c["final_url"] = _file_url(self.s, str(final)) + f"?v={int(final.stat().st_mtime)}"
+        c["kinds"] = [{"key": k, "label": v[0]} for k, v in adstory.PRODUCT_KINDS.items()]
+        c["product_kind_auto"] = adstory.kind_of(c)
+        c["expect"] = round(expect)
+        c["slots"] = self.capacity()
         return {**c, "refs": [self._ref_view(r) for r in c.get("refs") or []], "shots": shots,
                 "running": self.running(camp.batch_name(cid)) or bool(drawing and drawing.is_alive())}
 
@@ -1138,8 +1210,33 @@ class Studio:
             except Exception as exc:  # writer down or unusable answer: still give a starting plan
                 shots = camp.fallback_plan(c)
                 note = f"AI chưa lên được kịch bản ({vi_reason(str(exc))}), đã tạo bản gợi ý cơ bản."
-            camp.update(self.s, cid, shots=shots, plan_status="done", plan_error=note)
+            ad = {k: c[k] for k in ("continuity", "hook_text", "cta_text") if k in c}   # set by camp.parse_plan
+            camp.update(self.s, cid, shots=shots, plan_status="done", plan_error=note, **ad)
         self._chore(f"camplan-{cid}", run)
+
+    def _campaign_assemble(self, cid: str, store: Store, say: Callable[[str], None]) -> None:
+        """A long video ad: once no clip is waiting, join the finished ones in beat order into quang-cao.mp4."""
+        try:
+            c = camp.load(self.s, cid)
+        except LookupError:
+            return
+        batch = camp.batch_name(cid)
+        if not c.get("beats") or store.counts(batch)["pending"]:
+            return
+        done = {job: Path(out) for job, (status, out) in store.status_map(batch).items() if status == "done" and out}
+        clips = [(sh, done[sh["key"]]) for sh in c.get("shots") or [] if sh["key"] in done and done[sh["key"]].is_file()]
+        if not clips:
+            return
+        camp.update(self.s, cid, final_status="Đang ghép quảng cáo", final_error=None)
+        try:
+            adstory.assemble(c, clips, camp.folder(self.s, cid))
+            missing = len(c.get("shots") or []) - len(clips)
+            camp.update(self.s, cid, final_status="", final_error=f"Thiếu {missing} cảnh lỗi, bấm Dựng lại cảnh đó rồi "
+                        "ghép lại" if missing else None)
+            say(f"✓ Đã ghép quảng cáo {len(clips)} cảnh")
+        except Exception as exc:  # shown on the campaign with a retry button
+            camp.update(self.s, cid, final_status="", final_error=str(exc)[:300])
+            say(f"✗ Ghép quảng cáo lỗi: {exc}")
 
     def campaign_action(self, cid: str, verb: str, body: dict) -> dict:
         c = camp.load(self.s, cid)
@@ -1164,6 +1261,9 @@ class Studio:
             if c.get("output") == "video":
                 batch = camp.batch_name(cid)
                 specs = camp.video_specs(self.s, self.lib, c, keys)
+                cast = [r["id"] for r in c.get("refs") or [] if r["role"] == "character" and r["source"] == "char"]
+                if cast:   # faceqc checks every clip against these faces and re-renders a drifted one
+                    likeness.save_cast(batch_dir(self.s, batch), {sp.job_id: cast for sp in specs})
                 store = Store(self.s.db_path)
                 try:
                     store.sync(batch, specs)
@@ -1176,6 +1276,15 @@ class Studio:
                 self.start(batch, JOBS_DIR)
             else:
                 self._render_images(cid, keys)
+            return self.campaign(cid)
+        if verb == "assemble":                   # join again (after redoing a clip, or a failed join)
+            def run() -> None:
+                store = Store(self.s.db_path)
+                try:
+                    self._campaign_assemble(cid, store, lambda _m: None)
+                finally:
+                    store.close()
+            self._chore(f"campjoin-{cid}", run)
             return self.campaign(cid)
         raise LookupError(verb)
 
@@ -1197,7 +1306,7 @@ class Studio:
                 shot = next((sh for sh in c.get("shots") or [] if sh["key"] == k), None)
                 if shot is None:
                     return
-                camp.update_shot(self.s, cid, k, status="working")
+                camp.update_shot(self.s, cid, k, status="working", started=time.time())
                 try:
                     name = camp.render_image(self.s, self.lib, self.client, c, shot)
                 except Exception as exc:  # stored on the shot, shown with a retry button
@@ -1261,10 +1370,22 @@ class Studio:
         self.start(name, self.refs_dir_for(name))
         return {"ok": True}
 
+    def _no_video(self) -> set[str]:
+        """Accounts Meta refuses video for where they connect from (cached 30 s; empty on an old muse2api)."""
+        stamp, cached = getattr(self, "_novideo", (0.0, set()))
+        if time.time() - stamp > 30:
+            try:
+                cached = self.status.no_video()
+            except ApiError:
+                cached = set()
+            self._novideo = (time.time(), cached)
+        return cached
+
     def accounts(self) -> dict:
         data = self.client.accounts()
         out = []
         parked = self.guard.parked()
+        blocked = self._no_video()
         for a in data.get("accounts") or []:
             quota = a.get("quota") or {}
             out.append({
@@ -1274,8 +1395,10 @@ class Studio:
                 "essential_ok": a.get("essential_ok", False),
                 "plan": _vi_plan(quota.get("plan")), "used": quota.get("weekly_used_pct"),
                 "reset": _vi_date(quota.get("weekly_reset")),
-                "health": (_parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
+                "health": (NO_VIDEO_HEALTH if a.get("id") in blocked else
+                           _parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
                            else account_health(a)),
+                "proxy": str((a.get("proxy") or {}).get("server") or ""), "no_video": a.get("id") in blocked,
             })
         # every healthy account renders at once; shown so people can see the parallel speed-up
         speed = {"running": self.slots.used, "capacity": self.capacity(),
@@ -1290,6 +1413,48 @@ class Studio:
         if res.get("essential_missing"):
             raise FactoryError("Cookie thiếu hatch_sess. Đăng nhập muse.ai xong rồi lấy lại.")
         return {"added": res.get("count", 0)}
+
+    MAX_LOGINS = 6   # login windows open at once
+
+    def start_login(self, body: dict) -> dict:
+        """Open one clean browser window per pasted email (or one blank window); each saves its account by itself.
+        body: {emails: "a@x.com | nhãn
+...", account: id to log back in}. Passwords in the paste are ignored."""
+        account = str(body.get("account") or "").strip()
+        wanted = loginlib.parse_emails(str(body.get("emails") or "")) or [("", str(body.get("label") or "").strip())]
+        with self.lock:
+            self.logins = {k: v for k, v in self.logins.items()
+                           if v.is_alive() or time.time() - v.started < 900}
+            busy = sum(1 for v in self.logins.values() if v.is_alive())
+            if busy + len(wanted) > self.MAX_LOGINS:
+                raise FactoryError(f"Đang mở {busy} cửa sổ đăng nhập. Tối đa {self.MAX_LOGINS} cùng lúc, đợi xong bớt rồi thêm.")
+            work = self.s.output_dir / "dang-nhap"
+            for email, label in wanted:
+                lid = secrets.token_hex(4)
+                job = loginlib.Login(lid, work, self._login_saver(account), email=email, label=label)
+                self.logins[lid] = job
+                job.start()
+                time.sleep(0.3)   # windows open one after another, not on top of each other
+        return self.logins_view()
+
+    def _login_saver(self, account: str) -> Callable[[dict[str, str], dict[str, int], str], str]:
+        def save(cookies: dict[str, str], expires: dict[str, int], label: str) -> str:
+            known = {a.get("label") or "": a.get("id") for a in (self.client.accounts().get("accounts") or [])}
+            target = account or (known.get(label) if label else "")
+            if target:
+                self.client.update_cookies(target, cookies, expires)
+                done = f"Đã đăng nhập lại tài khoản {label or target}."
+            else:
+                res = self.client.import_cookies(cookies, expires, label)
+                done = f"Đã thêm tài khoản {label or (res.get('added') or [{}])[0].get('label', '')}."
+            self._capacity = (0.0, self._capacity[1])   # more slots on the next tick
+            self._alerts = (0.0, [])
+            return done
+        return save
+
+    def logins_view(self) -> dict:
+        jobs = sorted(self.logins.values(), key=lambda j: j.started)
+        return {"logins": [j.view() for j in jobs], "browser": bool(loginlib.find_browser())}
 
     def delete_account(self, account_id: str) -> dict:
         if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", account_id):
@@ -1315,14 +1480,49 @@ class Studio:
             return cached
         alerts = []
         parked = self.guard.parked()
+        blocked = self._no_video()
         for a in data.get("accounts") or []:
-            health = (_parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
+            health = (NO_VIDEO_HEALTH if a.get("id") in blocked else
+                      _parked_health(parked[a["id"]], str(a.get("note") or "")) if a.get("id") in parked and not a.get("enabled", True)
                       else account_health(a))
             if health["state"] in ("broken", "limit"):
                 alerts.append({"id": a.get("id"), "label": a.get("label") or a.get("id"), "state": health["state"],
                                "status": health["label"], "reason": health["reason"]})
         self._alerts = (time.time(), alerts)
         return alerts
+
+    def set_proxy(self, account_id: str, body: dict) -> dict:
+        """Test the proxy first (internet + Muse session through it), then save it and give the account video jobs
+        again; an empty server removes the proxy."""
+        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", account_id):
+            raise FactoryError("Tài khoản không hợp lệ")
+        server = str(body.get("server") or "").strip()
+        if server and not re.match(r"^(https?|socks5h?)://\S+$", server, re.I):
+            raise FactoryError("Proxy phải có dạng http://máy:cổng hoặc socks5://tên:mật-khẩu@máy:cổng")
+        if not server:
+            self.slow.set_proxy(account_id, None)
+            message = "Đã gỡ proxy, tài khoản đi mạng trực tiếp."
+        else:
+            try:
+                res = self.slow.test_proxy(account_id, server)
+            except ApiError as exc:
+                raise FactoryError(f"Proxy không dùng được: {_vi_error(str(exc))}") from None
+            if not res.get("proxy_reachable"):
+                raise FactoryError("Không ra được Internet qua proxy này. Kiểm tra địa chỉ, cổng, tên và mật khẩu.")
+            if res.get("session_ok") is False:
+                raise FactoryError(f"Proxy chạy (IP {res.get('exit_ip')}) nhưng Muse không nhận phiên đăng nhập qua nó.")
+            self.slow.set_proxy(account_id, server)
+            message = f"Đã gắn proxy. IP ra ngoài: {res.get('exit_ip')}. Studio thử tạo video lại bằng tài khoản này."
+        try:
+            self.slow.video_ok(account_id)        # a new route: let the next video job find out
+        except ApiError:
+            pass
+        if account_id in self.guard.parked():     # parked for the region: try it now
+            self.client.set_account_enabled(account_id, True)
+        self._novideo = (0.0, set())
+        self._capacity = (0.0, self._capacity[1])
+        self._alerts = (0.0, [])
+        return {"ok": True, "message": message}
 
     def test_account(self, account_id: str) -> dict:
         res = self.slow.test_account(account_id)
@@ -1397,6 +1597,27 @@ class Studio:
         else:
             self._analyze(char["id"])
         return self._char_view(self.lib.character(char["id"]))
+
+    def _stills_film(self, fid: str, batch: str) -> None:
+        """Phim từ ảnh switched on: draw a keyframe for every scene that has neither a finished
+        clip nor a picture (image quota only), then assemble the episodes (stills.py)."""
+        film = self.lib.film(fid)
+        store = Store(self.s.db_path)
+        try:
+            rows = {r.job_id: r for r in store.rows(batch)}
+        finally:
+            store.close()
+        need = [s["id"] for e, ep in enumerate(film.get("episodes") or [], start=1) for s in ep.get("scenes") or []
+                if not chosen_clip(rows, e, s) and not keyframe_path(self.lib, film, s)]
+
+        def produce() -> None:
+            self._chore(f"produce-{fid}", lambda: self._produce(batch, self._say(batch)))
+        if not need:
+            produce()
+            return
+        self.lib.update_film(fid, keyframe_status="Đang vẽ phân cảnh")
+        self._chore(f"keyframes-{fid}", lambda: make_keyframes(self.lib, self.slow, fid, need, score=self._keyframe_score),
+                    waiting=lambda msg: self.lib.update_film(fid, keyframe_status=f"Đang chờ: {msg}"), done=produce)
 
     def _keyframe_score(self, film: dict, scene: dict, image: Path) -> float | None:
         return likeness.image_people_score(self.lib, self.faceqc, film, scene, image)
@@ -1509,7 +1730,7 @@ class Studio:
         view = {**film, "batch": batch, "counts": counts, "total_scenes": len(bases),
                 "rendered": any(j in rows for j in bases), "running": self.running(batch),
                 "finals": finals, "srts": srts, "full": self._media_url(final_dir / f"{FULL_FILM}.mp4"),
-                "cover": _file_url(self.s, cover) if cover else None, "post": post,
+                "cover": _file_url(self.s, cover) if cover else None, "still": self._film_still(film), "post": post,
                 "takes_per_scene": int(film.get("takes_per_scene") or 1),
                 "music_url": self._media_url(self.lib.film_dir(film["id"]) / post["music"]) if post.get("music") else None,
                 "genre_label": GENRES.get(film.get("genre") or "", ("",))[0],
@@ -1542,6 +1763,22 @@ class Studio:
                                  if self.lib.char_dir(c).exists()]
             view["log"] = list(self.logs.get(batch, []))[-30:]
         return view
+
+    def _film_still(self, film: dict) -> str | None:
+        """A picture for the film card when no clip is rendered yet: the first opening frame drawn,
+        else the lead character's front portrait (or the first photo)."""
+        kdir = self.lib.film_dir(film["id"]) / "keyframes"
+        for ep in film.get("episodes") or []:
+            for s in ep["scenes"]:
+                if s.get("keyframe") and (url := self._media_url(kdir / s["keyframe"])):
+                    return url
+        for cid in film.get("cast") or []:
+            folder = self.lib.char_dir(cid)
+            pick = next(folder.glob("goc-chinh-dien.*"), None) or next(folder.glob("vai-1.*"), None) \
+                or next(folder.glob("photo1.*"), None)
+            if pick and (url := self._media_url(pick)):
+                return url
+        return None
 
     def _resync(self, fid: str) -> None:
         """New identity images change the prompts: give not-yet-rendered scenes the new ones
@@ -1765,7 +2002,7 @@ class Studio:
                 post["look"] = body["look"]
             if body.get("takes_per_scene") in (1, 2, 3):
                 self.lib.update_film(fid, takes_per_scene=body["takes_per_scene"])
-            for key in ("title_card", "upscale", "cta_card"):
+            for key in ("title_card", "upscale", "cta_card", "stills"):
                 if isinstance(body.get(key), bool):
                     post[key] = body[key]
             if body.get("music_db") is not None:
@@ -1774,6 +2011,8 @@ class Studio:
                 (self.lib.film_dir(fid) / post["music"]).unlink(missing_ok=True)
                 post["music"] = None
             self.lib.update_film(fid, post=post)
+            if body.get("stills") is True:
+                self._stills_film(fid, batch)
             return {"ok": True}
         if verb == "render":
             return self.render_film(fid)
@@ -2655,6 +2894,12 @@ def _parked_health(until: float, note: str = "") -> dict:
                       "Các tài khoản khác vẫn dựng bình thường."}
 
 
+NO_VIDEO_HEALTH = {"state": "limit", "label": "Không tạo được video ở khu vực này",
+                   "reason": "Meta chặn tạo video ở nơi tài khoản này kết nối (giới hạn lâu dài). Tài khoản vẫn vẽ ảnh và "
+                             "viết kịch bản. Muốn dựng video: dán proxy ở nước Muse làm video được (ví dụ Mỹ) vào ô Proxy "
+                             "bên dưới rồi bấm Lưu."}
+
+
 def account_health(a: dict, now: float | None = None) -> dict:
     """One muse2api account -> {"state": ok|warn|limit|broken|off, "label", "reason"} in Vietnamese.
     muse2api overwrites `note` on every success, keep-alive or failure, so it is the latest word."""
@@ -2818,6 +3063,8 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                 "/api/overview": studio.overview,
                 "/api/library": lambda: {"items": studio.library()},
                 "/api/accounts": studio.accounts,
+                "/api/brain": studio.brain_view,
+                "/api/logins": studio.logins_view,
                 "/api/claude": studio.claude.view,
                 "/api/characters": studio.characters,
                 "/api/films": studio.films,
@@ -2933,9 +3180,18 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.claude.test())
                 if path == "/api/accounts":
                     return self._json(200, studio.add_account(self._body()))
+                if path == "/api/accounts/login":
+                    return self._json(200, studio.start_login(self._body()))
+                if path == "/api/brain/teach":
+                    return self._json(200, studio.teach_muse())
+                if path == "/api/brain":
+                    return self._json(200, studio.save_brain(self._body()))
                 m = re.match(r"^/api/accounts/([^/]+)/delete$", path)
                 if m:
                     return self._json(200, studio.delete_account(m.group(1)))
+                m = re.match(r"^/api/accounts/([^/]+)/proxy$", path)
+                if m:
+                    return self._json(200, studio.set_proxy(unquote(m.group(1)), self._body()))
                 m = re.match(r"^/api/accounts/([^/]+)/test$", path)
                 if m:
                     return self._json(200, studio.test_account(m.group(1)))
@@ -2953,7 +3209,7 @@ def make_handler(studio: Studio, lan_key: str | None = None) -> type[BaseHTTPReq
                     return self._json(200, studio.remix_action(m.group(1), m.group(2), self._body()))
                 if path == "/api/campaigns":
                     return self._json(200, studio.add_campaign(self._body()))
-                m = re.match(r"^/api/campaigns/([0-9a-f]{10})/(plan|save|render|delete)$", path)
+                m = re.match(r"^/api/campaigns/([0-9a-f]{10})/(plan|save|render|delete|assemble)$", path)
                 if m:
                     return self._json(200, studio.campaign_action(m.group(1), m.group(2), self._body()))
                 if path == "/api/music/instruments":

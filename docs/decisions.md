@@ -89,3 +89,5 @@ phụ đề, fade, và zscale (lỗi khi đo).
 **Còn mở:** look mặc định `dien-anh` thêm `noise=alls=3:allf=t`. Đây là nguồn nhiễu lớn nhất (độ gắt
 1.40–1.72) và dễ bị nền tảng nén lại thành vệt khối. Nên bỏ nhiễu này hoặc để look mặc định là
 `off`. Việc này do phiên sở hữu LOOKS quyết định.
+
+> Các script `spikes/` nhắc ở trên đã xoá khỏi repo (2026-12-03); lấy lại bằng `git show a1c97cc:spikes/<tên file>`.

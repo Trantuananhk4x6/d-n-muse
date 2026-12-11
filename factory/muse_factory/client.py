@@ -59,6 +59,38 @@ class MuseClient:
         return self._request("POST", "/admin/accounts",
                              {"cookie_header": cookie_header, "label": label})
 
+    def import_cookies(self, cookies: dict[str, str], expires: dict[str, int], label: str = "") -> dict:
+        """A logged-in browser's muse.ai cookies (with real expiry times) as a new pool account."""
+        return self._request("POST", "/admin/accounts", {"cookies": cookies, "expires": expires, "label": label})
+
+    def update_cookies(self, account_id: str, cookies: dict[str, str], expires: dict[str, int]) -> dict:
+        """Fresh session cookies for an account that was logged out (keeps its id, label and proxy)."""
+        return self._request("POST", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}/cookies",
+                             {"cookies": cookies, "expires": expires})
+
+    def chat_on(self, account_id: str, prompt: str, timeout: int = 300) -> str:
+        """One chat turn on a chosen account (route added by backend/boot_multi.py)."""
+        res = self._request("POST", f"/x/accounts/{urllib.parse.quote(account_id, safe='')}/chat",
+                            {"prompt": prompt, "timeout": timeout})
+        return str(res.get("text") or "")
+
+    def no_video(self) -> set[str]:
+        """Accounts muse2api learned cannot make video where they are (boot_multi route)."""
+        return set(self._request("GET", "/x/no-video").get("accounts") or [])
+
+    def video_ok(self, account_id: str) -> dict:
+        return self._request("POST", f"/x/accounts/{urllib.parse.quote(account_id, safe='')}/video-ok")
+
+    def test_proxy(self, account_id: str, server: str) -> dict:
+        """Reach the internet through `server` and check the Muse session there (no generation, no quota)."""
+        return self._request("POST", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}/proxy/test",
+                             {"proxy": {"server": server}})
+
+    def set_proxy(self, account_id: str, server: str | None) -> dict:
+        """Route one account through an http(s)/socks5 proxy (None = direct again)."""
+        return self._request("PATCH", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}",
+                             {"proxy": {"server": server} if server else None})
+
     def set_account_enabled(self, account_id: str, enabled: bool) -> dict:
         return self._request("PATCH", f"/admin/accounts/{urllib.parse.quote(account_id, safe='')}",
                              {"enabled": enabled})

@@ -162,11 +162,29 @@ function progressBar(c) {
   return el;
 }
 
+// clicking a thumbnail shows it in the big portrait; kept per character across re-renders
+const viewing = new Map();   // character id -> image url shown large
+
+function showLarge(c, img) {
+  const card = document.querySelector(`.char-card[data-cid="${CSS.escape(c.id)}"]`);
+  if (!card) return;
+  const again = viewing.get(c.id) === img.url;
+  if (again) viewing.delete(c.id); else viewing.set(c.id, img.url);
+  const big = card.querySelector(".char-portrait > img");
+  if (big) {
+    big.src = again ? big.dataset.cover : img.url;
+    big.alt = again ? `Chân dung ${c.name}` : `${c.name}: ${img.label}`;
+  }
+  card.querySelectorAll(".strip-view").forEach((b) => b.setAttribute("aria-pressed", String(!again && b.dataset.url === img.url)));
+}
+
 function refThumb(c, img, removable) {
   const score = likeness(img.score);
   return h("li", { class: (img.angle ? "angle" : img.crop ? "crop" : "") + (img.drift ? " drift" : ""),
                    title: img.drift ? "Góc này vẽ lệch mặt so với ảnh gốc nên không được dùng để giữ mặt" : null },
-    h("img", { src: img.url, alt: img.label, loading: "lazy" }),
+    h("button", { type: "button", class: "strip-view", "data-url": img.url, "aria-label": `Xem lớn ${img.label}`,
+      "aria-pressed": String(viewing.get(c.id) === img.url), onclick: () => showLarge(c, img) },
+      h("img", { src: img.url, alt: "", loading: "lazy" })),
     h("span", { text: img.drift ? `${img.label} · lệch` : img.label }),
     score ? h("em", { class: `match ${score[1]}`, title: `${score[0]} (điểm ${img.score})`, "aria-label": score[0],
       text: score[2] }) : null,
@@ -225,9 +243,12 @@ function characterCard(c) {
         h("label", { class: "btn sm" }, voiceInput, c.voice_url ? "Đổi giọng mẫu" : "Tải giọng mẫu"),
         c.voice_url ? h("button", { class: "btn sm ghost", type: "button", text: "Bỏ giọng",
           onclick: () => charPost(c, "voice", { clear: true }, "Đã bỏ giọng mẫu") }) : null)));
-  return h("article", { class: "char-card" + (c.busy ? " busy" : "") },
+  const picked = images.find((i) => i.url === viewing.get(c.id));
+  if (!picked) viewing.delete(c.id);   // that picture was deleted or redrawn
+  return h("article", { class: "char-card" + (c.busy ? " busy" : ""), "data-cid": c.id },
     h("div", { class: "char-portrait" + (c.busy ? " learning" : "") },
-      cover ? h("img", { src: cover, alt: `Chân dung ${c.name}`, loading: "lazy" }) : null,
+      cover || picked ? h("img", { src: picked?.url || cover, "data-cover": cover || "", loading: "lazy",
+        alt: picked ? `${c.name}: ${picked.label}` : `Chân dung ${c.name}` }) : null,
       c.kind && c.kind !== "nguoi" ? h("span", { class: `char-kind-badge k-${c.kind}`, text: KIND_LABEL[c.kind] }) : null,
       h("div", { class: "char-caption" },
         h("span", { class: "char-name", text: c.name }),
@@ -347,7 +368,7 @@ function filmCard(f) {
   const pct = f.total_scenes ? (c.done / f.total_scenes) * 100 : 0;
   return h("a", { class: "film-card", href: `#phim/${f.id}` },
     h("div", { class: "film-poster", style: `background:${poster(f.title)}` },
-      f.cover ? videoEl(f.cover) : null,
+      f.cover ? videoEl(f.cover) : f.still ? h("img", { class: "poster-still", src: f.still, alt: "", loading: "lazy" }) : null,
       h("span", { class: "poster-title", text: f.title })),
     h("div", { class: "film-meta" },
       h("strong", { text: f.title }),
@@ -362,7 +383,7 @@ function filmCard(f) {
 async function refreshFilmList() {
   let films = [];
   try { const r = await api("/api/films"); films = r.films; genres = r.genres || genres; } catch (e) { toast(e.message, true); }
-  renderOnce($("#films"), JSON.stringify(films.map((f) => [f.id, f.script_status, f.script_step, f.episodes.length, f.counts, f.running, f.cover, f.full])),
+  renderOnce($("#films"), JSON.stringify(films.map((f) => [f.id, f.script_status, f.script_step, f.episodes.length, f.counts, f.running, f.cover, f.still, f.full])),
     () => films.length ? films.map(filmCard)
       : [h("div", { class: "empty" }, h("strong", { text: "Chưa có phim nào" }),
           "Tạo nhân vật trước, rồi bấm Phim mới. Muse lập dàn ý, viết từng tập, chia cảnh sẵn để dựng.")]);
@@ -798,7 +819,7 @@ function identityPanel(f) {
   const v = f.identity_view || { characters: [], locations: [], missing: [], status: "", untagged: 0 };
   if (!f.episodes.length && !v.characters.length && !v.locations.length) return null;
   const empty = !v.characters.length && !v.locations.length;
-  const open = detail.open.identity ?? (empty || v.missing.length > 0);
+  const open = detail.open.identity ?? empty;
   const busy = v.status.startsWith("Đang");
   const addName = h("input", { class: "id-add-name", placeholder: "Tên bối cảnh, ví dụ Phòng trọ Khang", "aria-label": "Tên bối cảnh mới" });
   const addLook = h("input", { class: "id-add-look", placeholder: "Mô tả cố định", "aria-label": "Mô tả bối cảnh mới" });
@@ -807,7 +828,7 @@ function identityPanel(f) {
     if (!addName.value.trim()) { addName.focus(); return; }
     await identityEdit({ kind: "location", name: addName.value.trim(), look: addLook.value, add: true }, "Đã thêm bối cảnh");
   } }, addName, addLook, h("button", { class: "btn sm", type: "submit", text: "Thêm bối cảnh" }));
-  return h("details", { class: "panel identity", open, ontoggle: (e) => { detail.open.identity = e.currentTarget.open; } },
+  return h("details", { class: "panel identity", "data-jump": "identity", open, ontoggle: (e) => { detail.open.identity = e.currentTarget.open; } },
     h("summary", {}, "Bộ nhận diện",
       v.missing.length ? h("span", { class: "id-badge", text: `${v.missing.length} chưa có ảnh` }) : null),
     h("div", { class: "panel-body identity-body" },
@@ -836,7 +857,7 @@ function identityPanel(f) {
 function biblePanel(f) {
   const b = f.bible;
   if (!b) return null;
-  const panel = h("details", { class: "panel", open: detail.open.bible,
+  const panel = h("details", { class: "panel", "data-jump": "bible", open: detail.open.bible,
     ontoggle: (e) => { detail.open.bible = e.currentTarget.open; } },
     h("summary", { text: "Dàn ý phim" }),
     h("div", { class: "panel-body bible" },
@@ -855,6 +876,7 @@ function postPanel(f) {
   const anyFinal = Object.keys(f.finals || {}).length > 0;
   const setPost = async (body, msg = "Đã lưu hậu kỳ") => {
     if (await post(`/api/films/${f.id}/post`, body, msg) && anyFinal) await post(`/api/films/${f.id}/produce`, {}, "Đang xuất lại các tập");
+    if (document.activeElement?.closest?.("#film-detail .panel")) document.activeElement.blur();  // else the redraw waits (editing guard)
     tickDetail();
   };
   const row = (label, items, key) => h("div", { class: "post-row" }, h("span", { class: "post-label", text: label }),
@@ -870,7 +892,7 @@ function postPanel(f) {
     } } });
   const db = Number(p.music_db ?? -20);
   const dbLabel = h("span", { class: "range-val", text: `${db} dB` });
-  return h("details", { class: "panel", open: detail.open.post, ontoggle: (e) => { detail.open.post = e.currentTarget.open; } },
+  return h("details", { class: "panel", "data-jump": "post", open: detail.open.post, ontoggle: (e) => { detail.open.post = e.currentTarget.open; } },
     h("summary", { text: "Hậu kỳ" }),
     h("div", { class: "panel-body post" },
       row("Chuyển cảnh", TRANSITIONS, "transition"),
@@ -886,6 +908,12 @@ function postPanel(f) {
       h("div", { class: "post-row" }, h("span", { class: "post-label", text: "Tuỳ chọn" }),
         h("div", { class: "chips" }, isAd(f) ? toggle("Thẻ CTA cuối video", "cta_card") : toggle("Tên tập đầu video", "title_card"),
           toggle("Xuất 1080p", "upscale"))),
+      h("div", { class: "post-row" }, h("span", { class: "post-label", text: "Thiếu video" }),
+        h("div", { class: "post-stack" },
+          h("div", { class: "chips" }, h("button", { type: "button", class: "switch", role: "switch", "aria-checked": Boolean(p.stills),
+            onclick: () => setPost({ stills: !p.stills }, p.stills ? "Đã tắt Phim từ ảnh" : "Phim từ ảnh: đang vẽ ảnh cho cảnh thiếu video rồi xuất phim") },
+            h("i"), "Phim từ ảnh")),
+          h("span", { class: "hint", text: "Khi Muse không tạo được video (chặn khu vực, hết lượt), cảnh đó dùng ảnh Muse vẽ, chuyển động theo kiểu máy quay của cảnh, kèm phụ đề. Chỉ tốn lượt ảnh. Cảnh đã có video vẫn dùng video." }))),
       h("div", { class: "post-row" }, h("span", { class: "post-label", text: "Nhạc nền" }),
         h("div", { class: "music" },
           f.music_url ? h("audio", { src: f.music_url, controls: true, preload: "none" }) : null,
@@ -933,7 +961,7 @@ function episodeBlock(f, ep, i, cast) {
     await filmPost("rewrite", { episode: i, note: note.value }, `Muse đang viết lại ${unit.toLowerCase()}`);
   } }, note, h("button", { class: "btn sm primary", type: "submit", text: "Viết lại" }));
   const list = h("ol", { class: "scenes" }, ep.scenes.map((sc) => sceneRow(sc, cast)));
-  return h("section", { class: "episode" + (ad ? " ad-variant" : ""), "data-summary": ep.summary || "",
+  return h("section", { class: "episode" + (ad ? " ad-variant" : ""), "data-jump": `ep${e}`, "data-summary": ep.summary || "",
                         "data-hook": ep.hook_line || "", "data-cta": ep.cta_line || "" },
     h("header", { class: "ep-head" },
       h("span", { class: "ep-no", text: unit }),
@@ -1038,7 +1066,8 @@ function buildDetail(f) {
   return [
     h("a", { class: "link back", href: "#phim", text: "Tất cả phim" }),
     h("div", { class: "detail-head" },
-      h("div", { class: "detail-poster", style: `background:${poster(f.title)}` }, f.cover ? videoEl(f.cover) : null),
+      h("div", { class: "detail-poster", style: `background:${poster(f.title)}` },
+        f.cover ? videoEl(f.cover) : f.still ? h("img", { class: "poster-still", src: f.still, alt: "", loading: "lazy" }) : null),
       h("div", { class: "detail-title" },
         h("h1", { class: "title", text: f.title }),
         h("p", { class: "lede", text: isAd(f)
@@ -1058,10 +1087,42 @@ function buildDetail(f) {
     f.idea ? h("p", { class: "idea", text: f.idea, title: "Bấm để xem hết / thu gọn",
       onclick: (e) => e.currentTarget.classList.toggle("open") }) : null,
     adBrief(f),
+    jumpBar(f),
     h("div", { class: "panels" }, identityPanel(f), biblePanel(f), postPanel(f)),
     h("div", { class: "episodes" }, f.episodes.map((ep, i) => episodeBlock(f, ep, i, cast))),
     h("div", { class: "log", id: "film-log", hidden: true }),
   ];
+}
+
+// sticky table of contents: the detail page runs to many screens (identity, outline, post, every episode)
+let jumpSpy = null;
+function jumpBar(f) {
+  const done = (e, ep) => ep.scenes.filter((s) => f.scene_state?.[baseJob(e, s.id)]?.status === "done").length;
+  const items = [
+    f.identity_view && (f.episodes.length || f.identity_view.characters.length) ? ["identity", "Nhận diện"] : null,
+    ["bible", "Dàn ý"], ["post", "Hậu kỳ"],
+    ...f.episodes.map((ep, i) => [`ep${i + 1}`, isAd(f) ? `Bản ${variantLetter(i)}` : `Tập ${i + 1}`,
+      `${done(i + 1, ep)}/${ep.scenes.length}`]),
+  ].filter(Boolean);
+  if (items.length < 3) return null;
+  const go = (key) => {
+    const el = document.querySelector(`[data-jump="${key}"]`);
+    if (!el) return;
+    if (el.tagName === "DETAILS") el.open = true;
+    el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  };
+  const nav = h("nav", { class: "film-jump", "aria-label": "Đi tới phần" },
+    items.map(([key, label, count]) => h("button", { type: "button", "data-to": key, onclick: () => go(key) },
+      label, count ? h("small", { text: count }) : null)));
+  jumpSpy?.disconnect();
+  jumpSpy = new IntersectionObserver((entries) => {   // highlight the part being read
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      nav.querySelectorAll("button").forEach((b) => b.toggleAttribute("aria-current", b.dataset.to === en.target.dataset.jump));
+    }
+  }, { rootMargin: "-80px 0px -70% 0px" });
+  requestAnimationFrame(() => document.querySelectorAll("[data-jump]").forEach((el) => jumpSpy.observe(el)));
+  return nav;
 }
 
 // ---------- film detail: live status (never touches the editable fields) ----------

@@ -74,7 +74,7 @@
 .song-meta { font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .badges:empty { display: none; }
-.badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 11px; font-size: 11.5px; font-weight: 600;
+.badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 11px; font-size: 12px; font-weight: 600;
          background: var(--navy); color: var(--navy-ink); }
 .badge.good { background: #3DC2832a; color: var(--green); }
 .badge.busy { background: var(--accent-soft); color: var(--accent); }

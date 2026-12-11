@@ -50,6 +50,10 @@ SAMPLE = 12             # embeddings per track used for its median similarity
 EMB_EVERY = 4           # ArcFace only on every 4th frame (~0.2 s each on CPU): tracks follow boxes, names need a few
 SMOOTH = (1.0, 2.0, 1.0)  # landmark weights over the previous, current and next frame
 CRF = 14                # x264 quality of the re-encoded clip (near-lossless at 1080p; the join re-encodes later)
+# inswapper paints the face at 128 px, so at 720p+ it looks smeared ("nhòe"). The swapped frame keeps
+# its low frequencies (face shape = identity) and takes the fine detail (lashes, lip edges, skin) back
+# from Muse's own render of the same frame: sharp again, SFace 0.743 -> 0.734 at sigma 1.5 (2026-12-03).
+DETAIL_SIGMA = 1.5      # 0 = off
 ENHANCE = False         # GFPGAN after the swap: sharper but scored ~0.05 lower and doubled the time (measured 2026-12-02)
 
 
@@ -295,12 +299,23 @@ def _frames(clip: Path, folder: Path) -> list[Path]:
     return sorted(folder.glob("f*.jpg"))
 
 
+def detail_filter(sigma: float) -> str:
+    """ffmpeg graph: [0] swapped frames, [1] the original render -> [v] = blur(swap) + highpass(render)."""
+    return (f"[0:v]format=yuv444p,gblur=sigma={sigma}[low];[1:v]format=yuv444p,split[r1][r2];"
+            f"[r2]gblur=sigma={sigma}[rb];[r1][rb]blend=all_mode=grainextract[high];"
+            "[low][high]blend=all_mode=grainmerge,format=yuv420p[v]")
+
+
 def _encode(folder: Path, clip: Path, dest: Path, fps: float) -> None:
     has_audio = probe(clip).has_audio
     cmd = [require("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-framerate", f"{fps or 24:.6f}",
-           "-i", str(folder / "f%05d.jpg")]
+           "-i", str(folder / "f%05d.jpg"), "-i", str(clip)]
+    if DETAIL_SIGMA > 0:   # low frequencies from the swap, fine detail from the render (see DETAIL_SIGMA)
+        cmd += ["-filter_complex", detail_filter(DETAIL_SIGMA), "-map", "[v]"]
+    else:
+        cmd += ["-map", "0:v"]
     if has_audio:
-        cmd += ["-i", str(clip), "-map", "0:v", "-map", "1:a", "-c:a", "copy"]
+        cmd += ["-map", "1:a", "-c:a", "copy"]
     cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(CRF), "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(dest)]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)

@@ -17,7 +17,7 @@ import time
 from typing import Callable
 
 from .client import ApiError, MuseClient
-from . import identity, kinds
+from . import brain, identity, kinds
 from .errors import FactoryError, is_transient, vi_reason
 from .library import Library
 
@@ -69,6 +69,8 @@ RULES = """Quy tắc phim ngắn ăn khách (bắt buộc):
 - Mỗi cảnh là MỘT cú máy liên tục ≤ 10 giây. Xen kẽ cỡ cảnh (toàn, trung, cận, đặc tả), không lặp một cỡ quá 2 lần liền.
 - Mỗi cảnh trọn MỘT hành động nhỏ làm xong trong thời lượng của nó: thấy rõ lúc bắt đầu và lúc xong, kết ở một nhịp
   tự nhiên (ánh nhìn, phản ứng, đặt đồ xuống). Việc dài hơn 10 giây thì tách thành nhiều cảnh liền nhau.
+- Hành động đúng cơ chế ngoài đời, đủ từng bước: mở nắp/cửa rồi mới lấy đồ bên trong, châm đèn có kính thì mở
+  cửa kính trước; không viết việc không thể xảy ra (đốt xuyên qua kính, đi xuyên cửa đóng).
 - Cùng bối cảnh thì cùng trang phục và ánh sáng.
 Quy tắc đạo diễn hình ảnh (như phim điện ảnh lớn):
 - Mỗi chuyển động máy phải có lý do: đi theo nhân vật di chuyển, hoặc đẩy vào khi cảm xúc dâng lên.
@@ -191,6 +193,21 @@ def scene_id() -> str:
     return "s" + secrets.token_hex(3)
 
 
+def _json_blocks(text: str) -> list[tuple[int, dict]]:
+    """Every top-level {} that parses on its own, as (length, object); nested ones are skipped."""
+    decoder, out, i = json.JSONDecoder(), [], text.find("{")
+    while i >= 0:
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            out.append((end - i, obj))
+        i = text.find("{", end)
+    return out
+
+
 def extract_json(text: str) -> dict:
     text = re.sub(r"```(?:json)?", "", text)
     start, end = text.find("{"), text.rfind("}")
@@ -199,7 +216,11 @@ def extract_json(text: str) -> dict:
     try:
         data = json.loads(text[start:end + 1])
     except ValueError as exc:
-        raise FactoryError(f"Kịch bản Muse trả về bị lỗi định dạng: {exc}") from None
+        # a cut-off draft before the real answer (idea from moonreel): keep the largest complete {} block
+        found = _json_blocks(text)
+        if not found:
+            raise FactoryError(f"Kịch bản Muse trả về bị lỗi định dạng: {exc}") from None
+        data = max(found, key=lambda b: b[0])[1]
     if not isinstance(data, dict):
         raise FactoryError("Kịch bản Muse trả về không đúng dạng")
     return data
@@ -329,7 +350,9 @@ def _chat(client: MuseClient, prompt: str, tries: int = 2,
     bad_json, waits = 0, list(RETRY_DELAYS)
     while True:
         try:
-            raw = client.chat(prompt, SYSTEM, images=images) if images else client.chat(prompt, SYSTEM)
+            lessons = brain.hints()   # what earlier renders taught (refused phrases, owner's rules)
+            system = f"{SYSTEM}\n\n{lessons}" if lessons else SYSTEM
+            raw = client.chat(prompt, system, images=images) if images else client.chat(prompt, system)
             return extract_json(raw)
         except FactoryError as exc:
             last, bad_json = exc, bad_json + 1

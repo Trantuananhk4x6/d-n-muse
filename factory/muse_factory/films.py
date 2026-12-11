@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import identity, kinds, scoring
+from . import identity, kinds, scoring, stills
 from .characters import FACE_REFS, face_refs, image_count, lock_block, voice_ref
 from .client import ApiError, MuseClient, reference_for_api
 from .errors import FactoryError
@@ -988,19 +988,28 @@ def _voice_target(lib: Library, film: dict) -> Callable[[dict, Path], Path | Non
     return target
 
 
+def scene_still(lib: Library, film: dict, e_no: int, index: int, scene: dict, final_dir: Path) -> Path | None:
+    """Phim từ ảnh: the scene's keyframe in motion (stills.scene_clip), for a scene with no finished clip."""
+    return stills.scene_clip(keyframe_path(lib, film, scene), scene, index, film["aspect"],
+                             final_dir.parent / "clips" / "anh", base_job(e_no, scene))
+
+
 def produce_episode(lib: Library, film: dict, rows: dict[str, JobRow], e_no: int, final_dir: Path) -> Path | None:
     """Join the chosen clips of one episode with smooth transitions, then subtitles, title
     card, background music and 1080p. Skips work when nothing changed."""
     episode = film["episodes"][e_no - 1]
-    found = [chosen_clip(rows, e_no, s) for s in episode["scenes"]]
+    post = {**POST_DEFAULTS, **(film.get("post") or {})}
+    found = [chosen_clip(rows, e_no, s) or (scene_still(lib, film, e_no, i, s, final_dir) if post.get("stills") else None)
+             for i, s in enumerate(episode["scenes"])]
     if not found or any(c is None for c in found):
         return None
     clips = match_clips(episode["scenes"], [c for c in found if c], _voice_target(lib, film))
-    post = {**POST_DEFAULTS, **(film.get("post") or {})}
     music = lib.film_dir(film["id"]) / post["music"] if post.get("music") else None
     dest = final_dir / f"tap{e_no:02d}.mp4"
     meta = final_dir / f".tap{e_no:02d}.recipe"
     joins, groups = join_plan(lib, film, episode["scenes"])
+    # a moving still joins its neighbours with a soft 1 s dissolve: a hard cut between two pictures reads as a slideshow
+    joins = ["scene" if stills.is_still(found[i]) or stills.is_still(found[i + 1]) else j for i, j in enumerate(joins)]
     recipe = _recipe(EDIT_VERSION, joins, groups, [(str(c), c.stat().st_mtime) for c in clips if c], post,
                      episode["title"],
                      episode.get("cta_line"),

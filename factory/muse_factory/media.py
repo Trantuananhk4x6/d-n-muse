@@ -32,13 +32,13 @@ from .errors import FactoryError
 
 SIZES = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (1080, 1080)}
 SIZES_1080 = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
-# light sharpening after the lanczos 1080p upscale. Measured (spikes/encode_audit.py, fine-detail
+# light sharpening after the lanczos 1080p upscale. Measured (docs/decisions.md, fine-detail
 # energy vs the source): 5:5:0.6 = 1.21x, 5:5:0.9 + 3:3:0.35 = 1.42x (boosts Muse's grain and block
 # noise: the "noisy" look), this = 1.07x at 0.6 dB PSNR cost; CAS / temporal denoise smoothed skin
 SHARPEN = "unsharp=3:3:0.3:3:3:0.0"
 # the film "look" a colourist would give the whole episode in one grade, plus a soft vignette and
 # gradfun (debands skies and walls without adding noise). No synthetic grain: noise=alls=3 was the
-# largest noise source in finished films (fine-detail energy 1.40-1.72x the source, spikes/encode_audit.py)
+# largest noise source in finished films (fine-detail energy 1.40-1.72x the source, docs/decisions.md)
 # and platforms re-encode grain into blocks; the user rejected the noisy look (2026-12-02)
 _GRAIN = "vignette=angle=PI/5:mode=backward,gradfun=0.6"
 LOOKS = {
@@ -67,7 +67,7 @@ MIN_KEEP = 3.0          # every shot stays on screen at least this long after tr
 MAX_TRIM_SHARE = 0.2    # ...and trims never remove more than this share of it
 CTA_HOLD = 2.0          # ads: hold the last frame this long so the call to action can be read
 CHUNK = 24              # xfade this many clips per ffmpeg run, then xfade the chunks
-# Encoding chain (measured: spikes/encode_audit.py, docs/decisions.md 2026-12-01). A Muse clip used to
+# Encoding chain (measured: docs/decisions.md 2026-12-01). A Muse clip used to
 # be x264-encoded at crf 18 3-4 times (normalize, xfade, xfade of chunks, finish), each pass costing
 # 1-1.7 dB. Now only DELIVERY_X264 is really lossy.
 # cached normalized parts (.norm): crf 4 = 54 dB vs the source at ~20 Mbps (~25 MB per 10 s clip at
@@ -260,7 +260,7 @@ def color_offsets(stats: list[ClipStats], groups: list[str]) -> list[tuple[float
     """Per clip (dY, dU, dV) that pulls its average colour toward the median of the other
     clips shot in the same location. Gentle and capped: a lamp switched off stays dark."""
     out: list[tuple[float, float, float] | None] = []
-    for i, (st, group) in enumerate(zip(stats, groups)):
+    for st, group in zip(stats, groups):
         mates = [s.yuv for j, s in enumerate(stats) if groups[j] == group and group]
         if len(mates) < 2:
             out.append(None)

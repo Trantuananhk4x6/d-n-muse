@@ -9,6 +9,7 @@ import { refreshCampaigns } from "./campaign.js";
 import { initRemix } from "./remix.js";
 import { refreshMusic, reloadMusicCast } from "./music.js";
 import { refreshQueue, queueBadge } from "./queue.js";
+import { initAccountsExtra, refreshBrain } from "./brain.js";
 
 const VIEWS = ["tao", "phim", "nhan-vat", "kho-mau", "loat", "nhac", "quang-cao", "hang-doi", "thu-vien", "tai-khoan"];
 
@@ -40,7 +41,10 @@ function show(route) {
   }
   if (state.view === "nhac") reloadMusicCast();
   document.querySelectorAll(".nav a").forEach((a) => {
-    if (a.dataset.view === state.view) a.setAttribute("aria-current", "page");
+    if (a.dataset.view === state.view) {
+      a.setAttribute("aria-current", "page");
+      if (matchMedia("(max-width: 820px)").matches) a.scrollIntoView({ inline: "nearest", block: "nearest" });   // phone bar scrolls sideways
+    }
     else a.removeAttribute("aria-current");
   });
   refreshView();
@@ -494,10 +498,9 @@ async function refreshAccounts() {
     $("#accounts").dataset.sig = "";
     return;
   }
-  if (!accounts.length) $("#add-account").open = true;
   renderAccountAlert(accounts);
   renderOnce($("#accounts"), JSON.stringify(accounts), () => accounts.length ? accounts.map(accountCard)
-    : [h("div", { class: "empty" }, h("strong", { text: "Chưa có tài khoản" }), "Làm theo 2 bước bên dưới để thêm.")]);
+    : [h("div", { class: "empty" }, h("strong", { text: "Chưa có tài khoản" }), "Dán email vào ô Đăng nhập bên dưới.")]);
 }
 
 // summary above the cards: which accounts need the user, and what to do
@@ -560,9 +563,27 @@ function accountCard(a) {
       h("div", { class: "bar" }, h("span", { style: `width:${Math.min(100, a.used)}%` })),
       a.reset ? h("span", { text: `Làm mới ${a.reset}` }) : null));
   }
+  card.append(proxyRow(a));
   card.append(h("div", { class: "account-foot" },
     h("span", { text: expires ? `Phiên đăng nhập đến ${expires}` : "" }), delBtn));
   return card;
+}
+
+// One proxy per account (Meta blocks video by region): tested before it is saved.
+function proxyRow(a) {
+  const input = h("input", { class: "proxy-input", value: a.proxy || "", spellcheck: "false", autocomplete: "off",
+    placeholder: "Proxy, ví dụ socks5://tên:mật-khẩu@máy:cổng", "aria-label": `Proxy cho ${a.label}` });
+  const save = h("button", { class: "btn sm", type: "button", text: a.proxy ? "Đổi" : "Lưu", onclick: async () => {
+    save.disabled = true; save.textContent = "Đang thử proxy";
+    try {
+      const r = await api(`/api/accounts/${encodeURIComponent(a.id)}/proxy`, { server: input.value.trim() });
+      toast(r.message);
+    } catch (e) { toast(e.message, true); }
+    save.disabled = false;
+    $("#accounts").dataset.sig = ""; refreshAccounts();
+  } });
+  return h("div", { class: "proxy-row" + (a.no_video || a.proxy ? "" : " quiet") },
+    h("span", { class: "proxy-label", text: a.proxy ? "Proxy đang dùng" : "Proxy" }), input, save);
 }
 
 $("#cookie-form").addEventListener("submit", async (e) => {
@@ -587,7 +608,7 @@ async function refreshView() {
   if (state.view === "tao") await refreshCreate();
   else if (state.view === "loat") { if (!mediaLoaded) { mediaLoaded = true; refreshMedia(); } await refreshBatches(); }
   else if (state.view === "thu-vien") await refreshLibrary();
-  else if (state.view === "tai-khoan") await refreshAccounts();
+  else if (state.view === "tai-khoan") { await refreshAccounts(); refreshBrain(); }
   else if (state.view === "phim") await refreshFilms(state.arg);
   else if (state.view === "nhan-vat") await refreshCharacters();
   else if (state.view === "kho-mau") await refreshSamples();
@@ -619,3 +640,4 @@ if (automated) {
     " trong Chrome hoặc Edge của bạn, hoặc kéo-thả / dán ảnh (Ctrl+V)."));
 }
 initRemix();
+initAccountsExtra(() => { $("#accounts").dataset.sig = ""; refreshAccounts(); refreshOverview(); });

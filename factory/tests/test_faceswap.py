@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from muse_factory import faceswap
@@ -140,6 +141,34 @@ class SwapClipTest(unittest.TestCase):
         self.lib.update_character(self.lan["id"], face_consent=True, kind="con-vat")
         self.assertFalse(faceswap.may_swap(self.lib.character(self.lan["id"])))
         self.assertEqual([p["name"] for p in faceswap.clip_cast(self.lib, self.clip)], ["Minh"])
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class DetailTest(unittest.TestCase):
+    """inswapper's 128 px face is soft: the encode takes fine detail back from Muse's render."""
+
+    def psnr(self, a: Path, b: Path) -> float:
+        out = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(a), "-i", str(b), "-lavfi", "psnr", "-f", "null", "-"],
+                             capture_output=True, text=True).stderr
+        return float(out.rsplit("average:", 1)[1].split()[0])
+
+    def test_soft_swapped_frames_get_the_render_detail_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            clip, soft = tmp / "render.mp4", tmp / "soft.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x568:rate=24:duration=1",
+                            "-pix_fmt", "yuv420p", "-crf", "12", str(clip)], check=True)
+            folder = tmp / "f"
+            frames = faceswap._frames(clip, folder)
+            for f in frames:   # stand-in for the swap: the same picture, smeared like an upscaled 128 px face
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(f), "-vf", "gblur=sigma=2.5",
+                                "-q:v", "1", str(f)], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-framerate", "24", "-i", str(folder / "f%05d.jpg"),
+                            "-pix_fmt", "yuv420p", "-crf", "12", str(soft)], check=True)
+            for sigma, dest in ((0, tmp / "off.mp4"), (faceswap.DETAIL_SIGMA, tmp / "on.mp4")):
+                with unittest.mock.patch.object(faceswap, "DETAIL_SIGMA", sigma):
+                    faceswap._encode(folder, clip, dest, 24)
+            self.assertGreater(self.psnr(tmp / "on.mp4", clip), self.psnr(tmp / "off.mp4", clip) + 3)
 
 
 if __name__ == "__main__":

@@ -141,6 +141,20 @@ class StudioFilmsTest(unittest.TestCase):
         self.assertEqual((post["transition"], post["subtitles"], post["upscale"]), ("black", "file", True))
         self.assertEqual(self.call(f"/api/films/{film['id']}/khong-co", {})[0], 404)
 
+    def test_photo_film_draws_missing_pictures_then_assembles(self) -> None:
+        film = self.film_with_scenes()
+        fid = film["id"]
+        drawn: list[list[str]] = []
+        produced: list[str] = []
+        with mock.patch("muse_factory.studio.make_keyframes", side_effect=lambda *a, **k: drawn.append(a[3])), \
+                mock.patch.object(self.studio, "_produce", side_effect=lambda batch, _say: produced.append(batch)):
+            self.assertEqual(self.call(f"/api/films/{fid}/post", {"stills": True})[0], 200)
+            self.wait(lambda: produced, 10)
+        self.assertTrue(self.lib.film(fid)["post"]["stills"])
+        scenes = [s["id"] for ep in self.lib.film(fid)["episodes"] for s in ep["scenes"]]
+        self.assertEqual(drawn, [scenes])                 # nothing rendered yet: every scene needs a picture
+        self.assertEqual(produced, [f"phim-{fid}"])
+
     def test_render_draws_face_lock_stills_first(self) -> None:
         lan = new_character(self.lib, "Lan", "áo dài trắng", [(b"img", ".png")])
         film = new_film(self.lib, {"title": "Khoá", "episodes": 1, "scenes": 2, "cast": [lan["id"]], "chain": False})
